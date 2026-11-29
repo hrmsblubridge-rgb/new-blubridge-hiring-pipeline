@@ -58,6 +58,56 @@ Frontend:
 - `/app/frontend/src/components/AppShell.js` (nav entry)
 - `/app/backend/tests/test_iter176_lock_slot.py` (new)
 
+### 2026-02-?? — iter177 · Six-requirement bundle (Edit Applicant / Undo / Walk-in / Shortlisted / Modules sync / Tester)
+
+**Shipped (all six requirements landed as one atomic batch)**
+
+Backend:
+- New `bb_edit.py` — Edit Applicant Information module. 3 admin-only endpoints:
+  `GET /api/bb/edit-applicant/search?q=…` (reuses Manual OTP Verify min-length rules, 2-char letters / 6-digit numeric),
+  `GET /api/bb/edit-applicant/{id}`,
+  `PUT /api/bb/edit-applicant/{id}`. Updates `bb_registrations` + mirrors to `pipeline_data`; records a narrow audit entry in `bb_applicant_edits`.
+- Status cascades inside the PUT reuse existing primitives — the Attended branch mirrors walk-in verify (`otp_verified=True`, `otp_verified_source=ADMIN_EDIT_VERIFIED`, no-show follow-up suppressed); the Not Attended / Interview Scheduled branch mirrors admin-revoke (`otp_verified=False`, `reversal_marker=True`, restores follow-up by clearing `missed_marked` + per-channel flags + `missed_reminder_token`); Interview Not Scheduled clears schedule + invalidates OTP; combinations without schedule_date/time for Attended / Interview Scheduled are rejected with 400.
+- Duplicate-contact guard: email / phone changes 409 if the new value belongs to any other non-superseded applicant.
+- `bb_walkin.admin_revoke_attendance` now clears `missed_marked`, `missed_reminder_wa_sent`, `missed_reminder_email_sent`, `missed_reminder_token` after a reversal — so the no-show worker re-evaluates and re-fires the eligible channels when the schedule is past the 1h threshold and attendance is no longer verified. `missed_reminder_sent_at` is preserved as audit history.
+- `bb_walkin.schedule_and_verify_walkin` accepts optional `schedule_date` + `schedule_time` (label `"02:30 PM"` or `HH:MM[:SS]`); the admin-selected values override the legacy auto-slot. When both blank, the original "today + next slot" path still runs.
+- `GET /api/bb/attended-for-scores?status=…` — new server-side filter on `result_status` (case-insensitive exact match). `All` / empty is a no-op. Combines with existing name/email/phone/date filters.
+- `PUT /api/bb/applicant-score/{email}` — no code change needed (status is already free-form string); `"Shortlisted"` is accepted alongside `On Hold / Selected / Rejected`.
+
+Frontend:
+- New `frontend/src/config/modules.js` — single source of truth for admin modules (label / desc / icon / path / tone / sidebarOnly). `AppShell.js` sidebar and `Home.js` Modules dashboard both consume this; adding or renaming a module here updates both places automatically.
+- New `frontend/src/pages/EditApplicantInfo.js` — matches Manual OTP Verify's design (page header, search cards, 2-column form rows, confirmation buttons). Search → read-only view → Update toggles edit mode → Save/Cancel.
+- New route `/edit-applicant` in `App.js`.
+- `ManualOtpVerify.js` — Undo Verification is now a direct admin confirm (no more `reversal-requests` + Super-Admin approval). The modal shows the exact spec copy (`"Are you sure you want to undo the attendance verification…"`); on confirm, it calls `/admin-revoke` and refreshes. The old request-and-approve dialog is removed.
+- `ManualOtpVerify.js` walk-in dialog — collects Scheduled Date + Scheduled Time inline (once physical presence is confirmed); `Confirm Walk-in` is disabled until all three are set. Submits `schedule_date` + `schedule_time` to the backend.
+- `UpdateScores.js` — Status dropdown now includes `Shortlisted` between `On hold` and `Selected`; a new `Status` filter row-level dropdown (`All / On Hold / Shortlisted / Selected / Rejected`) is added alongside Name / Email / Phone. Reset and All-Records clear the filter back to `All`. Filter re-fetches on change.
+
+**Tester re-registration (Req 6)** — already handled by iter175's `bb_test_credentials`-driven bypass + the existing `register_applicant` supersede logic. The test confirms the preview endpoint still returns `scenario=none` for authorised testers so Case 1 / Case 2 selection is bypassed intentionally for QA testers. The role-selection dialogs for non-tester shortlisted-but-unscheduled and scheduled-but-not-attended candidates (iter174) remain untouched and keep working.
+
+**Audit / data-integrity**
+- All backend writes go through the existing bb_registrations + pipeline_data mirror pattern.
+- `bb_applicant_edits` is append-only; carries before/after values + actor + timestamp + edited field list.
+- The admin-revoke restore of follow-up flags is idempotent (worker's own dedup still gates duplicate sends).
+
+**Validation**
+- Preview DB was temporarily switched to `hiring_ai_testing` for the test run, then restored to `hr_analytics`.
+- iter177 pytest 10/10 + iter176 6/6 + iter175 6/6 + iter174 6/6 + iter173 5/5 + iter172 7/7 = 40/40 green.
+- Zero live outbound. All seeds uuid-tagged + 2099-xx-xx dates. Teardown narrowly scoped (tagged rows + 2099 dates + edits in the last 5 minutes).
+
+**Files changed**
+- `/app/backend/bb_edit.py` (new)
+- `/app/backend/bb_walkin.py` (admin-revoke + walk-in schedule_date/time)
+- `/app/backend/bb_modules.py` (`status` query param in /attended-for-scores)
+- `/app/backend/server.py` (mounts bb_edit)
+- `/app/frontend/src/config/modules.js` (new shared registry)
+- `/app/frontend/src/pages/EditApplicantInfo.js` (new)
+- `/app/frontend/src/pages/Home.js` (consumes registry)
+- `/app/frontend/src/components/AppShell.js` (consumes registry)
+- `/app/frontend/src/pages/ManualOtpVerify.js` (undo + walk-in date/time)
+- `/app/frontend/src/pages/UpdateScores.js` (Shortlisted + status filter)
+- `/app/frontend/src/App.js` (route)
+- `/app/backend/tests/test_iter177_all_six_reqs.py` (new)
+
 ### 2026-02-?? — iter176.1 · Lock Slot UX hotfix (page takeover removed)
 
 The 409 handler on `POST /api/pub/schedule/{token}` was calling `setError(detail)`

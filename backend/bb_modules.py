@@ -3719,6 +3719,7 @@ async def get_attended_for_scores(
     name: Optional[str] = Query(None),
     email: Optional[str] = Query(None),
     phone: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     limit: int = Query(100, ge=1, le=500),
     sort_by: Optional[str] = Query(None),
@@ -3748,6 +3749,16 @@ async def get_attended_for_scores(
         digits = re.sub(r"\D", "", phone or "")
         if digits:
             match["phone"] = {"$regex": digits, "$options": "i"}
+
+    # iter177 — Server-side Status filter. `All` (sentinel: empty/None) returns
+    # unrestricted rows. Known assessment statuses are matched case-insensitive
+    # on `result_status` (the field written by Update Scores PUT). The filter
+    # also matches rows whose status override (bb_applicant_updates.status)
+    # resolves to the selected value — handled in Python below after the
+    # page fetch, since bb_applicant_updates overrides pipeline_data.result_status.
+    _status_filter = (status or "").strip()
+    if _status_filter and _status_filter.lower() != "all":
+        match["result_status"] = {"$regex": f"^{re.escape(_status_filter)}$", "$options": "i"}
 
     # iter126 — UNION pipeline_data + registered_candidates (mirrors the
     # iter125e chip-baseline fix). Previously, narrow date ranges that

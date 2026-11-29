@@ -4617,6 +4617,11 @@ try:
     from bb_manual import manual_router, init_manual, _ensure_default_test_credentials
     init_manual(db, get_current_user)
     app.include_router(manual_router)
+
+    # iter177 — Edit Applicant Information module.
+    from bb_edit import edit_router, init_edit
+    init_edit(db, get_current_user)
+    app.include_router(edit_router)
 except Exception:
     import traceback
     traceback.print_exc()

@@ -4,37 +4,17 @@ import axios from 'axios';
 import { toast } from 'sonner';
 import { useAuth } from '../context/AuthContext';
 import {
-    SquaresFour, ChartBar, FileText, CalendarCheck, PencilLine, Table,
-    MagnifyingGlass, Briefcase, FolderOpen, GraduationCap, CalendarBlank,
-    ShieldCheck, SignOut, List, X, UserCircle, WhatsappLogo, Question,
-    EnvelopeSimple, Flask, UserMinus, Users, Power, PhoneCall, MapPin,
+    SquaresFour, SignOut, List, X, Flask, Power,
 } from '@phosphor-icons/react';
+import { MODULES } from '../config/modules';
 
 const API = process.env.REACT_APP_BACKEND_URL;
 
+// iter177 — Sidebar derives from the shared MODULES registry. The only
+// hardcoded entry is the top "Modules" entry which deep-links to Home.
 const NAV = [
     { label: 'Modules', icon: SquaresFour, path: '/home' },
-    { label: 'Analytics Dashboard', icon: ChartBar, path: '/dashboard' },
-    { label: 'Hiring Forms', icon: FileText, path: '/hiring-forms' },
-    { label: 'Interview Schedule Reports', icon: CalendarCheck, path: '/interview-reports' },
-    { label: 'Update Applicants Scores', icon: PencilLine, path: '/update-scores' },
-    { label: 'Score & Round', icon: Table, path: '/score-round' },
-    { label: 'Candidate Journey', icon: MagnifyingGlass, path: '/candidate-journey' },
-    { label: 'Bulk Communication', icon: WhatsappLogo, path: '/whatsapp-resend' },
-    { label: 'Manual Applicant Alerts', icon: EnvelopeSimple, path: '/manual-alerts' },
-    { label: 'Manual OTP Verify', icon: ShieldCheck, path: '/manual-otp-verify' },
-    { label: 'Missing Applicants', icon: UserMinus, path: '/missing-applicants' },
-    { label: 'Tester Credentials', icon: Flask, path: '/tester-credentials' },
-    { label: 'Create Job Roles', icon: Briefcase, path: '/manage-job-roles' },
-    { label: 'Create Job Openings', icon: FolderOpen, path: '/job-openings' },
-    { label: 'College Drives', icon: GraduationCap, path: '/college-schedules' },
-    { label: 'Set Holidays', icon: CalendarBlank, path: '/set-holidays' },
-    { label: 'Lock Slot', icon: CalendarBlank, path: '/lock-slot' },
-    { label: 'Team Score', icon: Users, path: '/team-score' },
-    { label: 'Verify Applicant OTP', icon: ShieldCheck, path: '/verify-otp' },
-    { label: 'AI Calling', icon: PhoneCall, path: '/ai-calling' },
-    { label: 'Chennai Availability', icon: MapPin, path: '/settings/interview-availability' },
-    // { label: 'Help & Templates', icon: Question, path: '/help' },
+    ...MODULES.map(m => ({ label: m.label, icon: m.icon, path: m.path })),
 ];
 
 export default function AppShell({ children }) {

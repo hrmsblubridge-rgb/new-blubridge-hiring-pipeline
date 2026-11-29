@@ -71,8 +71,9 @@ export default function ManualOtpVerify() {
     const [applicant, setApplicant] = useState(null);  // lookup payload
     const [verified, setVerified] = useState(null);    // post-verify applicant payload
     // iter163 — Undo + walk-in modal state.
-    const [undoModal, setUndoModal] = useState({ open: false, reason: '', text: '' });
-    const [walkInModal, setWalkInModal] = useState({ open: false, presenceConfirmed: false, chennaiConfirmed: false });
+    // iter177 — Undo now uses direct admin-revoke with a mandatory confirm.
+    const [undoModal, setUndoModal] = useState({ open: false });
+    const [walkInModal, setWalkInModal] = useState({ open: false, presenceConfirmed: false, chennaiConfirmed: false, scheduleDate: '', scheduleTime: '' });
     // iter163b — Admin direct revoke state + the caller's effective perms.
     const [myPerms, setMyPerms] = useState({});
     const [adminRevokeModal, setAdminRevokeModal] = useState({ open: false, remarks: '' });
@@ -96,28 +97,40 @@ export default function ManualOtpVerify() {
     };
 
     const submitUndoRequest = async () => {
+        // iter177 — Direct Undo (no Super-Admin approval step). The sole
+        // admin confirms → backend flips attendance and restores follow-up
+        // eligibility in one call.
         try {
-            await axios.post(`${API}/api/bb/manual-otp/reversal-requests`, {
+            await axios.post(`${API}/api/bb/manual-otp/admin-revoke`, {
                 registration_id: applicant.id || applicant._id,
-                reason_code: undoModal.reason,
-                reason_text: undoModal.text,
+                remarks: 'Undo Verification (admin confirm)',
             }, { withCredentials: true });
-            toast.success('Correction request submitted for admin review');
-            setUndoModal({ open: false, reason: '', text: '' });
-        } catch (err) { toast.error(err?.response?.data?.detail || 'Submission failed'); }
+            toast.success('Attendance verification undone. Status set to Not Attended.');
+            setUndoModal({ open: false });
+            if (applicant.email || applicant.phone) selectApplicant({ email: applicant.email, phone: applicant.phone });
+        } catch (err) { toast.error(err?.response?.data?.detail || 'Undo failed'); }
     };
 
     const submitWalkIn = async () => {
         try {
-            const r = await axios.post(`${API}/api/bb/manual-otp/walk-in`, {
+            // iter177 — Required date + time are collected in the dialog
+            // and sent to the backend; backend prefers these over the
+            // auto-computed "today + next slot" when both are present.
+            if (!walkInModal.scheduleDate || !walkInModal.scheduleTime) {
+                toast.error('Please select the walk-in date and time.');
+                return;
+            }
+            const payload = {
                 registration_id: applicant.id || applicant._id,
                 physical_presence_confirmed: !!walkInModal.presenceConfirmed,
                 chennai_availability_confirmed: !!walkInModal.chennaiConfirmed,
                 accept_capacity_override: true,
-            }, { withCredentials: true });
+                schedule_date: walkInModal.scheduleDate,
+                schedule_time: _slotToHMS(walkInModal.scheduleTime),
+            };
+            const r = await axios.post(`${API}/api/bb/manual-otp/walk-in`, payload, { withCredentials: true });
             toast.success(`Walk-in verified · slot ${r.data.assigned_interview_slot_ist}`);
-            setWalkInModal({ open: false });
-            // Re-fetch to show the new verified state.
+            setWalkInModal({ open: false, presenceConfirmed: false, chennaiConfirmed: false, scheduleDate: '', scheduleTime: '' });
             if (applicant.email || applicant.phone) selectApplicant({ email: applicant.email, phone: applicant.phone });
         } catch (err) { toast.error(err?.response?.data?.detail || 'Walk-in failed'); }
     };
@@ -375,13 +388,16 @@ export default function ManualOtpVerify() {
                                         <CheckCircle size={18} weight="fill" />
                                         Applicant has already verified their OTP !
                                     </div>
-                                    {/* iter163 — Request Undo Verification (Feature A). Opens a
-                                        mandatory-reason modal; backend enforces the per-feature
-                                        permission flag `can_request_otp_reversal`. */}
-                                    <button onClick={() => setUndoModal({ open: true, reason: '', text: '' })}
+                                    {/* iter163 — Undo Verification.
+                                        iter177 — No approval workflow. Opens a
+                                        mandatory-confirm dialog; on confirm
+                                        the attendance flips immediately and
+                                        the no-show follow-up eligibility is
+                                        restored. */}
+                                    <button onClick={() => setUndoModal({ open: true })}
                                         data-testid="manual-otp-undo-btn"
                                         className="mt-3 px-4 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold text-sm flex items-center gap-2">
-                                        <ArrowLeftIcon size={14} weight="bold" /> Request Undo Verification
+                                        <ArrowLeftIcon size={14} weight="bold" /> Undo Verification
                                     </button>
                                     {/* iter163b — Admin direct revoke. Only shown when the caller
                                         has can_approve_otp_reversal; backend 403s anyone else. */}
@@ -430,35 +446,26 @@ export default function ManualOtpVerify() {
                         </div>
                     </div>
                 )}
-                {/* iter163 — Undo modal */}
+                {/* iter177 — Undo Verification confirmation (replaces the
+                    former request-and-approve dialog). Exact copy per spec. */}
                 {undoModal.open && (
                     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" data-testid="manual-otp-undo-modal">
                         <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4">
-                            <h3 className="font-semibold text-[#1a2332]">Request Undo Verification</h3>
-                            <p className="text-xs text-[#6b7280]">Attendance stays VERIFIED until a top-level admin reviews. Reason is required.</p>
-                            <select value={undoModal.reason} onChange={e => setUndoModal({ ...undoModal, reason: e.target.value })}
-                                data-testid="manual-otp-undo-reason"
-                                className="w-full border border-[#e5e3d8] rounded-lg px-3 py-2 text-sm">
-                                <option value="">Select reason…</option>
-                                <option value="wrong_candidate">Wrong candidate verified</option>
-                                <option value="accidental">Attendance verified accidentally</option>
-                                <option value="not_present">Candidate not physically present</option>
-                                <option value="incorrect_record">Incorrect verification record</option>
-                                <option value="other">Other — specify below</option>
-                            </select>
-                            {undoModal.reason === 'other' && (
-                                <textarea value={undoModal.text} onChange={e => setUndoModal({ ...undoModal, text: e.target.value })}
-                                    data-testid="manual-otp-undo-text"
-                                    placeholder="Explain the correction…" rows={3}
-                                    className="w-full border border-[#e5e3d8] rounded-lg px-3 py-2 text-sm" />
-                            )}
+                            <h3 className="font-semibold text-[#1a2332]" data-testid="manual-otp-undo-title">Undo Attendance Verification</h3>
+                            <p className="text-sm text-[#374151]" data-testid="manual-otp-undo-message">
+                                Are you sure you want to undo the attendance verification for this candidate?
+                                The candidate's status will be changed to Not Attended, and the related attendance
+                                records will be updated accordingly.
+                            </p>
                             <div className="flex justify-end gap-2 pt-2">
-                                <button onClick={() => setUndoModal({ open: false, reason: '', text: '' })}
+                                <button onClick={() => setUndoModal({ open: false })}
                                     data-testid="manual-otp-undo-cancel"
                                     className="px-3 py-2 rounded-lg border border-[#e5e3d8] text-sm">Cancel</button>
-                                <button onClick={submitUndoRequest} disabled={!undoModal.reason || (undoModal.reason === 'other' && !undoModal.text.trim())}
+                                <button onClick={submitUndoRequest}
                                     data-testid="manual-otp-undo-submit"
-                                    className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm disabled:opacity-50">Submit Request</button>
+                                    className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm">
+                                    Confirm Undo Verification
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -491,18 +498,46 @@ export default function ManualOtpVerify() {
                         </div>
                     </div>
                 )}
-                {/* iter163 — Walk-in modal */}
+                {/* iter163 — Walk-in modal. iter177 — collects date + time
+                    directly in the same dialog (no separate page). */}
                 {walkInModal.open && (
                     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" data-testid="manual-otp-walkin-modal">
                         <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4">
                             <h3 className="font-semibold text-[#1a2332]">Schedule &amp; Verify Walk-in</h3>
-                            <p className="text-xs text-[#6b7280]">Today's IST slot will be auto-assigned (10:00–17:00, 30-min granularity). You must confirm physical presence.</p>
                             <label className="flex items-start gap-2 text-sm">
                                 <input type="checkbox" checked={walkInModal.presenceConfirmed}
                                     onChange={e => setWalkInModal({ ...walkInModal, presenceConfirmed: e.target.checked })}
                                     data-testid="manual-otp-walkin-presence" className="mt-1" />
                                 <span>Candidate is physically present at Chennai office right now.</span>
                             </label>
+                            {walkInModal.presenceConfirmed && (
+                                <div className="space-y-2 border-t border-[#ece9dc] pt-3">
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <div>
+                                            <label className="text-[11px] font-semibold text-[#6b7280] uppercase tracking-wider">Scheduled Date</label>
+                                            <input type="date" value={walkInModal.scheduleDate}
+                                                min={new Date().toISOString().slice(0,10)}
+                                                onChange={e => {
+                                                    const v = e.target.value;
+                                                    if (isBlockedDate(v)) { toast.warning('That date is a Sunday or configured holiday.'); }
+                                                    setWalkInModal({ ...walkInModal, scheduleDate: v });
+                                                }}
+                                                data-testid="manual-otp-walkin-date"
+                                                className="w-full bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm" />
+                                        </div>
+                                        <div>
+                                            <label className="text-[11px] font-semibold text-[#6b7280] uppercase tracking-wider">Scheduled Time</label>
+                                            <select value={walkInModal.scheduleTime}
+                                                onChange={e => setWalkInModal({ ...walkInModal, scheduleTime: e.target.value })}
+                                                data-testid="manual-otp-walkin-time"
+                                                className="w-full bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm">
+                                                <option value="">Select Time</option>
+                                                {TIME_SLOTS.map(t => <option key={t} value={t}>{t}</option>)}
+                                            </select>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
                             {applicant?.chennai_availability_latest === false && (
                                 <label className="flex items-start gap-2 text-sm">
                                     <input type="checkbox" checked={walkInModal.chennaiConfirmed}
@@ -512,10 +547,11 @@ export default function ManualOtpVerify() {
                                 </label>
                             )}
                             <div className="flex justify-end gap-2 pt-2">
-                                <button onClick={() => setWalkInModal({ open: false })}
+                                <button onClick={() => setWalkInModal({ open: false, presenceConfirmed: false, chennaiConfirmed: false, scheduleDate: '', scheduleTime: '' })}
                                     data-testid="manual-otp-walkin-cancel"
                                     className="px-3 py-2 rounded-lg border border-[#e5e3d8] text-sm">Cancel</button>
-                                <button onClick={submitWalkIn} disabled={!walkInModal.presenceConfirmed}
+                                <button onClick={submitWalkIn}
+                                    disabled={!walkInModal.presenceConfirmed || !walkInModal.scheduleDate || !walkInModal.scheduleTime}
                                     data-testid="manual-otp-walkin-submit"
                                     className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm disabled:opacity-50">Confirm Walk-in</button>
                             </div>

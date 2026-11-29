@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -191,6 +192,13 @@ class WalkInBody(BaseModel):
     physical_presence_confirmed: bool = Field(..., description="Must be true")
     chennai_availability_confirmed: bool = False
     accept_capacity_override: bool = False
+    # iter177 — Admin-selected interview date / time for the walk-in.
+    # When provided, these REPLACE the auto-computed "today + next slot".
+    # The frontend confirmation dialog now collects both values so the
+    # admin can assign a walk-in to any valid date/time (future or today).
+    # Back-compat: when both are blank/null, the legacy auto-slot path runs.
+    schedule_date: Optional[str] = None   # YYYY-MM-DD
+    schedule_time: Optional[str] = None   # HH:MM(:SS)? or 'HH:MM AM/PM'
 
 
 # ── Audit writes ───────────────────────────────────────────────────────────
@@ -491,6 +499,20 @@ async def admin_revoke_attendance(data: AdminRevokeBody, request: Request):
         {"_id": r.inserted_id},
         {"$set": {"reversal_event_id": evt}}
     )
+
+    # iter177 — Restore no-show follow-up eligibility. The follow-up worker
+    # treats `missed_marked=False` + cleared per-channel flags as "not yet
+    # dispatched", so once the schedule crosses the 1-hour threshold again
+    # (or is already past it), the worker re-fires the eligible channels.
+    # Preserves `missed_reminder_sent_at` as audit-only history on the flip.
+    await _db.bb_registrations.update_one(
+        {"_id": reg_oid},
+        {"$set": {"missed_marked": False,
+                  "missed_reminder_wa_sent": False,
+                  "missed_reminder_email_sent": False,
+                  "missed_reminder_token": ""}}
+    )
+
     return {"success": True, "request_id": req_id, "status": "APPROVED",
             "reversal_event_id": evt, "source": "admin_direct"}
 
@@ -536,9 +558,30 @@ async def schedule_and_verify_walkin(data: WalkInBody, request: Request):
 
     # ─ Slot calculation (section 6) ─
     now_ist = _now_ist()
-    assigned_label = calc_walkin_slot(now_ist)
-    assigned_hms = _slot_to_hms(assigned_label)
-    today_ist = now_ist.strftime("%Y-%m-%d")
+    # iter177 — When the admin provides an explicit date + time, honour them.
+    # Otherwise fall back to today's auto-computed slot (legacy behaviour).
+    admin_date = (data.schedule_date or "").strip()
+    admin_time = (data.schedule_time or "").strip()
+    if admin_date and admin_time:
+        # Accept either '10:30 AM' (label) or 'HH:MM[:SS]' (24h).
+        if re.match(r"^\d{1,2}:\d{2}\s*(AM|PM)$", admin_time, re.IGNORECASE):
+            assigned_label = admin_time.upper().replace(" AM", " AM").replace(" PM", " PM")
+            assigned_hms = _slot_to_hms(assigned_label)
+        else:
+            # 24h — normalise to HH:MM:00 and derive the label.
+            m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", admin_time)
+            if not m:
+                raise HTTPException(400, "Invalid schedule_time; use HH:MM or 'HH:MM AM/PM'")
+            hh, mm = int(m.group(1)), int(m.group(2))
+            assigned_hms = f"{hh:02d}:{mm:02d}:00"
+            disp_h = hh if hh == 12 else (hh % 12 if hh > 12 else hh)
+            period = "AM" if hh < 12 else "PM"
+            assigned_label = f"{disp_h:02d}:{mm:02d} {period}"
+        today_ist = admin_date
+    else:
+        assigned_label = calc_walkin_slot(now_ist)
+        assigned_hms = _slot_to_hms(assigned_label)
+        today_ist = now_ist.strftime("%Y-%m-%d")
     actual_verification_at = datetime.now(timezone.utc).isoformat()
 
     # ─ Capacity override (section 7) — permit but flag ─

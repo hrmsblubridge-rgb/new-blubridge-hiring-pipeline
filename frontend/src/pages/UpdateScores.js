@@ -46,6 +46,9 @@ export default function UpdateScores() {
     const [filterName, setFilterName] = useState('');
     const [filterEmail, setFilterEmail] = useState('');
     const [filterPhone, setFilterPhone] = useState('');
+    // iter177 — Assessment Status filter (All / On Hold / Shortlisted /
+    // Selected / Rejected). Default is All → no backend status restriction.
+    const [filterStatus, setFilterStatus] = useState('All');
     const [filterOpts, setFilterOpts] = useState({ name: [], email: [], phone: [] });
     const [showUpdate, setShowUpdate] = useState(null);
     const [updateStatus, setUpdateStatus] = useState('On hold');
@@ -81,6 +84,8 @@ export default function UpdateScores() {
     useEffect(() => {
         filterRefs.current = { filterName, filterEmail, filterPhone };
     }, [filterName, filterEmail, filterPhone]);
+    // iter177 — Re-fetch when the status dropdown changes.
+    useEffect(() => { setPage(1); fetchApplicants(1, pageSize, sort); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [filterStatus]);
 
     const fetchApplicants = useCallback(async (pg = 1, sz = 100, sortState = null) => {
         setLoading(true);
@@ -92,6 +97,7 @@ export default function UpdateScores() {
             if (fn.trim()) params.name = fn.trim();
             if (fe.trim()) params.email = fe.trim();
             if (fp.trim()) params.phone = fp.trim();
+            if (filterStatus && filterStatus !== 'All') params.status = filterStatus;
             if (sortState?.by) { params.sort_by = sortState.by; params.sort_dir = sortState.dir; }
             const r = await axios.get(`${API}/api/bb/attended-for-scores`, { params, withCredentials: true });
             setApplicants(r.data.data || []);
@@ -359,11 +365,23 @@ export default function UpdateScores() {
                             {filterOpts.phone.map(v => <option key={v} value={v} />)}
                         </datalist>
                     </div>
+                    <div className="space-y-1">
+                        <label className="text-xs text-zinc-500 uppercase tracking-wider">Status</label>
+                        <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)}
+                            data-testid="us-filter-status"
+                            className="block w-40 bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm focus:outline-none focus:border-zinc-500">
+                            <option value="All">All</option>
+                            <option value="On Hold">On Hold</option>
+                            <option value="Shortlisted">Shortlisted</option>
+                            <option value="Selected">Selected</option>
+                            <option value="Rejected">Rejected</option>
+                        </select>
+                    </div>
                     <button onClick={applyFilter} data-testid="apply-btn" className="flex items-center gap-2 px-5 py-2 bg-emerald-700 hover:bg-emerald-600 text-sm font-medium"><FunnelSimple size={16} /> Apply</button>
                     {/* iter113 — Reset → today/today | All Records → drop dates */}
-                    <button onClick={() => { setStartDate(_today); setEndDate(_today); setFilterName(''); setFilterEmail(''); setFilterPhone(''); setTimeout(applyFilter, 0); }} data-testid="reset-btn"
+                    <button onClick={() => { setStartDate(_today); setEndDate(_today); setFilterName(''); setFilterEmail(''); setFilterPhone(''); setFilterStatus('All'); setTimeout(applyFilter, 0); }} data-testid="reset-btn"
                         className="flex items-center gap-2 px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-sm font-medium">Reset</button>
-                    <button onClick={() => { setStartDate(''); setEndDate(''); setFilterName(''); setFilterEmail(''); setFilterPhone(''); setTimeout(applyFilter, 0); }} data-testid="all-records-btn"
+                    <button onClick={() => { setStartDate(''); setEndDate(''); setFilterName(''); setFilterEmail(''); setFilterPhone(''); setFilterStatus('All'); setTimeout(applyFilter, 0); }} data-testid="all-records-btn"
                         className="flex items-center gap-2 px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-sm font-medium border border-zinc-700">All Records</button>
                     <button onClick={() => handleExport('xlsx')} data-testid="export-xlsx-btn" className="flex items-center gap-2 px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-sm font-medium"><Export size={16} /> Export XLSX</button>
                     <button onClick={() => handleExport('csv')} data-testid="export-csv-btn" className="flex items-center gap-2 px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-sm font-medium"><Export size={16} /> Export CSV</button>
@@ -424,7 +442,7 @@ export default function UpdateScores() {
                         <div className="space-y-1.5">
                             <label className="text-xs text-zinc-500 uppercase tracking-wider">Status</label>
                             <select value={updateStatus} onChange={e => setUpdateStatus(e.target.value)} data-testid="status-select" className="w-full bg-zinc-800 border border-zinc-700 px-3 py-2 text-sm focus:outline-none focus:border-zinc-500">
-                                <option>On hold</option><option>Rejected</option><option>Selected</option>
+                                <option>On hold</option><option>Shortlisted</option><option>Selected</option><option>Rejected</option>
                             </select>
                         </div>
                         <div className="space-y-2">

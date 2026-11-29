@@ -1,26 +1,7 @@
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { ChartBar, FileText, CalendarCheck, PencilLine, Briefcase, FolderOpen, CalendarBlank, ShieldCheck, GraduationCap, MagnifyingGlass, Table, ArrowRight, WhatsappLogo, EnvelopeSimple, Flask, UserMinus, Users } from '@phosphor-icons/react';
-
-const NAV_ITEMS = [
-    { label: 'Analytics Dashboard', desc: 'Upload datasets, view summaries and applicants', icon: ChartBar, path: '/dashboard', tone: 'blue' },
-    { label: 'Hiring Forms', desc: 'Create form types and application forms with conditions', icon: FileText, path: '/hiring-forms', tone: 'violet' },
-    { label: 'Interview Schedule Reports', desc: 'View and export interview schedule data', icon: CalendarCheck, path: '/interview-reports', tone: 'cyan' },
-    { label: 'Update Applicants Scores', desc: 'Manage rounds and update candidate scores', icon: PencilLine, path: '/update-scores', tone: 'emerald' },
-    { label: 'Score & Round', desc: 'Excel-like table — per-round scores, status, induction dates', icon: Table, path: '/score-round', tone: 'sky' },
-    { label: 'Candidate Journey', desc: 'View full lifecycle — rounds, scores, status, induction date', icon: MagnifyingGlass, path: '/candidate-journey', tone: 'indigo' },
-    { label: 'Bulk Communication Center', desc: 'Send Interview Schedule, Schedule Details, OTP, Follow-up or Rejection (Mail + WhatsApp)', icon: WhatsappLogo, path: '/whatsapp-resend', tone: 'whatsapp' },
-    { label: 'Manual Applicant Alerts', desc: 'Manually trigger any messaging flow (shortlist / OTP / follow-up / reject) per candidate', icon: EnvelopeSimple, path: '/manual-alerts', tone: 'violet' },
-    { label: 'Manual OTP Verify', desc: 'Mark a candidate as Attended (otp_verified=true) by email + phone', icon: ShieldCheck, path: '/manual-otp-verify', tone: 'orange' },
-    { label: 'Missing Applicants', desc: 'Shortlisted-but-not-scheduled · Scheduled-but-not-attended — filter and export', icon: UserMinus, path: '/missing-applicants', tone: 'rose' },
-    { label: 'Tester Credentials', desc: 'Manage QA email/phone pairs that bypass the 4-month registration cooldown', icon: Flask, path: '/tester-credentials', tone: 'pink' },
-    { label: 'Create Job Roles', desc: 'Define and manage job titles', icon: Briefcase, path: '/manage-job-roles', tone: 'navy' },
-    { label: 'Create Job Openings', desc: 'Publish job openings for recruitment', icon: FolderOpen, path: '/job-openings', tone: 'rose' },
-    { label: 'College Drives', desc: 'Configure interview schedules per college and role', icon: GraduationCap, path: '/college-schedules', tone: 'pink' },
-    { label: 'Set Holidays', desc: 'Configure holidays to block interview scheduling', icon: CalendarBlank, path: '/set-holidays', tone: 'orange' },
-    { label: 'Team Score', desc: 'Track internal team member scores per round — isolated from hiring pipeline', icon: Users, path: '/team-score', tone: 'indigo' },
-    { label: 'Verify Applicant OTP', desc: 'Verify applicant attendance via phone and OTP', icon: ShieldCheck, path: '/verify-otp', tone: 'teal' },
-];
+import { ArrowRight } from '@phosphor-icons/react';
+import { MODULES } from '../config/modules';
 
 const TONE = {
     blue:    { bg: 'bg-blue-50',    fg: 'text-blue-600',    ring: 'ring-blue-100' },
@@ -40,12 +21,14 @@ const TONE = {
 export default function Home() {
     const { user } = useAuth();
     const navigate = useNavigate();
-
     const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+    // iter177 — Modules dashboard sources from the shared config so every
+    // sidebar entry has a corresponding shortcut. Items flagged
+    // `sidebarOnly` (utility / nested pages) are intentionally excluded.
+    const items = MODULES.filter(m => !m.sidebarOnly);
 
     return (
         <div className="min-h-screen" data-testid="home-page">
-            {/* Page header */}
             <header className="bg-[#faf9f1] border-b border-[#e5e3d8] px-6 lg:px-10 py-6">
                 <div className="mx-auto flex items-center justify-between flex-wrap gap-4">
                     <div className="pl-12 lg:pl-0">
@@ -66,14 +49,14 @@ export default function Home() {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
-                    {NAV_ITEMS.map((item) => {
-                        const t = TONE[item.tone];
+                    {items.map((item) => {
+                        const t = TONE[item.tone] || TONE.navy;
                         return (
                             <button
                                 key={item.path}
                                 onClick={() => navigate(item.path)}
                                 data-testid={`nav-${item.path.slice(1)}`}
-                                className={`group relative text-left p-5 bg-[#fffdf7] border border-[#e5e3d8] rounded-2xl hover:shadow-md hover:-translate-y-0.5 hover:border-[#1d3a8a]/30 transition-all duration-200`}
+                                className="group relative text-left p-5 bg-[#fffdf7] border border-[#e5e3d8] rounded-2xl hover:shadow-md hover:-translate-y-0.5 hover:border-[#1d3a8a]/30 transition-all duration-200"
                             >
                                 <div className="flex items-start justify-between gap-3">
                                     <div className={`w-11 h-11 rounded-xl ${t.bg} ring-4 ${t.ring} flex items-center justify-center shrink-0`}>
