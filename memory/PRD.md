@@ -58,6 +58,21 @@ Frontend:
 - `/app/frontend/src/components/AppShell.js` (nav entry)
 - `/app/backend/tests/test_iter176_lock_slot.py` (new)
 
+### 2026-02-?? — iter176.1 · Lock Slot UX hotfix (page takeover removed)
+
+The 409 handler on `POST /api/pub/schedule/{token}` was calling `setError(detail)`
+which tripped the full-page error view (`if (error) return <div>…`). Fix in
+`InterviewSchedule.js`:
+- Added `isLocked()` and a `LOCKED_MSG` constant matching the backend string
+  exactly (`"Slots are full for the selected date. Please select another date"`).
+- Date picker `onChange` now checks `isLocked` alongside `isBlocked` and alerts
+  with the spec message without clearing the page.
+- `handleSchedule` branches on 409: locked-date 409 → alert + clear date/time +
+  re-fetch `locked_dates`; any other 409 (e.g. OTP-verified) keeps the previous
+  `setError` behaviour so the terminal lockout page still renders.
+- Behaviour now mirrors Sunday/holiday exactly — popup only, user can pick
+  another date and submit.
+
 ### 2026-02-?? — iter175 · Tester full bypass on preview
 
 **Shipped**

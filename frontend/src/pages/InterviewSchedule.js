@@ -113,6 +113,11 @@ export default function InterviewSchedule() {
         if (isSunday(dateStr)) return true;
         return (info?.holidays || []).includes(dateStr);
     };
+    // iter176 — Lock Slot: dates admin-locked for new bookings. Treated
+    // exactly like Sunday/holiday on the client (alert + clear selection),
+    // but checked separately so we can show the spec-mandated message.
+    const isLocked = (dateStr) => !!dateStr && (info?.locked_dates || []).includes(dateStr);
+    const LOCKED_MSG = 'Slots are full for the selected date. Please select another date';
 
     // iter79 — Spec #6: When the selected date is today, disable all slots
     // whose 12-hour label is earlier than the current LOCAL system time.
@@ -127,6 +132,7 @@ export default function InterviewSchedule() {
     const handleSchedule = async () => {
         if (!date || !time) { alert('Please select date and time'); return; }
         if (isBlocked(date)) { alert('This date is a holiday or Sunday'); return; }
+        if (isLocked(date)) { alert(LOCKED_MSG); setDate(''); setTime(''); return; }
         if (isSlotDisabled(time)) { alert('Selected time slot is in the past. Please pick a future slot.'); return; }
         setSubmitting(true);
         try {
@@ -142,7 +148,17 @@ export default function InterviewSchedule() {
         } catch (e) {
             const status = e.response?.status;
             const detail = e.response?.data?.detail || 'Failed';
-            if (status === 409) {
+            // iter176 — Lock Slot race: admin locked the date between page load
+            // and submit. Show the exact spec message as a popup only, refresh
+            // the locked_dates list so the picker knows, and clear the
+            // selection — DO NOT tear down the whole page.
+            if (status === 409 && detail === LOCKED_MSG) {
+                alert(LOCKED_MSG);
+                setDate('');
+                setTime('');
+                // Re-fetch so the (now locked) date is reflected in the gate.
+                axios.get(`${API}/api/pub/schedule/${token}`).then(r => setInfo(r.data)).catch(() => {});
+            } else if (status === 409) {
                 // OTP already verified — block reschedule with a clear message
                 alert(detail);
                 setError(detail);
@@ -265,8 +281,10 @@ export default function InterviewSchedule() {
                                 <div>
                                     <label className="text-xs text-gray-700 font-semibold" htmlFor="sched-date-input">Date</label>
                                     <input id="sched-date-input" type="date" value={date} min={today} onChange={e => {
-                                        if (!isBlocked(e.target.value)) { setDate(e.target.value); setTime(''); }
-                                        else alert('Sundays and holidays are not available');
+                                        const v = e.target.value;
+                                        if (isBlocked(v)) { alert('Sundays and holidays are not available'); return; }
+                                        if (isLocked(v)) { alert(LOCKED_MSG); return; }
+                                        setDate(v); setTime('');
                                     }} data-testid="sched-date"
                                         className="mt-1 w-full bg-white border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#2563eb] focus:border-[#2563eb]" />
                                 </div>
