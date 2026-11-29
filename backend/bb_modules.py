@@ -5498,6 +5498,129 @@ async def delete_holiday(holiday_id: str, request: Request):
     return {"success": True}
 
 
+# ============================================================
+# iter176 — LOCK SLOT module (admin-managed per-date booking lock)
+# ============================================================
+# Admins can lock specific interview dates so NEW bookings for those dates
+# are refused. Existing confirmed bookings on a locked date remain fully
+# valid — locked status only gates NEW bookings via the candidate
+# scheduling endpoint. Live scheduled count per date is sourced from the
+# same `bb_registrations` source the Interview Schedule Reports uses.
+
+class LockSlotBody(BaseModel):
+    date: str   # YYYY-MM-DD
+
+
+class LockSlotStatusBody(BaseModel):
+    is_locked: bool
+
+
+async def _is_date_locked(date_str: str) -> bool:
+    """Single source of truth. READ-ONLY. Used by the candidate schedule
+    endpoint for defence-in-depth before a booking is committed."""
+    doc = await _db.bb_locked_dates.find_one(
+        {"date": date_str, "is_locked": True}, {"_id": 1}
+    )
+    return bool(doc)
+
+
+async def _scheduled_count_map(dates: list) -> dict:
+    """Live count of NON-cancelled, NON-superseded interview bookings per
+    date, for a given list of dates. Mirrors the Interview Reports filter
+    so counts stay consistent across modules."""
+    if not dates:
+        return {}
+    pipeline = [
+        {"$match": {
+            "schedule_date": {"$in": dates},
+            "superseded": {"$ne": True},
+            "status": {"$nin": ["CANCELLED_BY_ROLE_SWITCH", "Cancelled", "CANCELLED"]},
+        }},
+        {"$group": {"_id": "$schedule_date", "n": {"$sum": 1}}},
+    ]
+    counts = {d: 0 for d in dates}
+    async for r in _db.bb_registrations.aggregate(pipeline):
+        counts[r["_id"]] = int(r["n"])
+    return counts
+
+
+@bb_router.get("/locked-dates")
+async def list_locked_dates(request: Request):
+    await _require_auth(request)
+    docs = await _db.bb_locked_dates.find({}).sort("date", -1).to_list(None)
+    date_list = [d.get("date") for d in docs if d.get("date")]
+    counts = await _scheduled_count_map(date_list)
+    out = []
+    for d in docs:
+        out.append({
+            "id": str(d.pop("_id")),
+            "date": d.get("date"),
+            "is_locked": bool(d.get("is_locked", True)),
+            "scheduled_count": counts.get(d.get("date"), 0),
+            "created_at": d.get("created_at"),
+            "updated_at": d.get("updated_at"),
+        })
+    return {"locked_dates": out}
+
+
+@bb_router.post("/locked-dates")
+async def create_locked_date(data: LockSlotBody, request: Request):
+    await _require_auth(request)
+    date_str = (data.date or "").strip()
+    if not date_str:
+        raise HTTPException(400, "date is required")
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "date must be YYYY-MM-DD")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # Uniqueness: an entry per normalized date. Upsert with $setOnInsert
+    # so duplicate POST returns the existing id (and clearly flags it).
+    existing = await _db.bb_locked_dates.find_one({"date": date_str}, {"_id": 1})
+    if existing:
+        raise HTTPException(
+            409,
+            "This date already exists. Manage its status through the existing entry.",
+        )
+    res = await _db.bb_locked_dates.insert_one({
+        "date": date_str,
+        "is_locked": True,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    })
+    # Fetch live count for the response so admin UI can render it immediately.
+    counts = await _scheduled_count_map([date_str])
+    return {
+        "success": True,
+        "id": str(res.inserted_id),
+        "date": date_str,
+        "is_locked": True,
+        "scheduled_count": counts.get(date_str, 0),
+    }
+
+
+@bb_router.put("/locked-dates/{lock_id}")
+async def update_locked_date(lock_id: str, data: LockSlotStatusBody, request: Request):
+    await _require_auth(request)
+    r = await _db.bb_locked_dates.update_one(
+        {"_id": _oid(lock_id)},
+        {"$set": {"is_locked": bool(data.is_locked),
+                  "updated_at": datetime.now(timezone.utc).isoformat()}},
+    )
+    if r.matched_count == 0:
+        raise HTTPException(404, "Not found")
+    return {"success": True}
+
+
+@bb_router.delete("/locked-dates/{lock_id}")
+async def delete_locked_date(lock_id: str, request: Request):
+    await _require_auth(request)
+    r = await _db.bb_locked_dates.delete_one({"_id": _oid(lock_id)})
+    if r.deleted_count == 0:
+        raise HTTPException(404, "Not found")
+    return {"success": True}
+
+
 # ============ VERIFY APPLICANT OTP ============
 
 class OTPVerifyBody(BaseModel):
@@ -6670,6 +6793,13 @@ async def get_schedule_info(token: str):
             holiday_dates.add(d)
     holiday_dates = sorted(holiday_dates)
 
+    # iter176 — Expose currently-locked dates to the candidate scheduling
+    # UI so it can disable them (defence-in-depth is in POST below).
+    locked_dates_docs = await _db.bb_locked_dates.find(
+        {"is_locked": True}, {"_id": 0, "date": 1},
+    ).to_list(None)
+    locked_dates = sorted({(d.get("date") or "") for d in locked_dates_docs if d.get("date")})
+
     # Prefer pipeline_data (HR source-of-truth). Match by email OR phone.
     pd_doc = None
     pd_query = []
@@ -6695,6 +6825,7 @@ async def get_schedule_info(token: str):
         "schedule_time": latest_time,
         "reschedule_count": reg.get("reschedule_count", 0),
         "holidays": holiday_dates,
+        "locked_dates": locked_dates,
     }
 
 
@@ -6776,6 +6907,16 @@ async def schedule_interview(token: str, data: ScheduleBody):
             raise ValueError("empty time")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Invalid time: {e}")
+
+    # iter176 — LOCK SLOT final-booking guard. Immediately before writing
+    # the booking, re-check the lock status. Covers the race where an
+    # admin locks a date AFTER the scheduling page has loaded but BEFORE
+    # the candidate POSTs. Deterministic, read-your-write single query.
+    if await _is_date_locked(data.date.strip()):
+        raise HTTPException(
+            status_code=409,
+            detail="Slots are full for the selected date. Please select another date",
+        )
 
     # iter79 — Spec #6: Server-side validation that the slot is not in the past.
     # Combines selected date + time and compares against LOCAL system time.

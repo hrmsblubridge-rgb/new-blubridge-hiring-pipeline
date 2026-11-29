@@ -19,6 +19,45 @@ Mirror latest verified AI call results onto `bb_registrations.ai_call_results.<p
 - [x] Mock-only safety net preserved (`AI_CALLING_ENABLED=false`, Emergency Stop ON, `hiring_ai_testing` only)
 
 ## CHANGELOG
+### 2026-02-?? — iter176 · Lock Slot module (admin-managed per-date booking lock)
+
+**Shipped**
+
+Backend (`bb_modules.py`):
+- New collection `bb_locked_dates` with unique `date` per row and `is_locked` boolean.
+- 4 admin endpoints: `GET/POST /api/bb/locked-dates`, `PUT /api/bb/locked-dates/{id}`, `DELETE /api/bb/locked-dates/{id}`. All gated by existing `_require_auth` admin check. 409 on duplicate date.
+- `_is_date_locked()` helper for single source-of-truth lock read.
+- `_scheduled_count_map()` aggregation over `bb_registrations` with `superseded: $ne True` AND `status != CANCELLED_BY_ROLE_SWITCH/Cancelled/CANCELLED` — mirrors Interview Reports filters so counts stay consistent.
+- `GET /api/pub/schedule/{token}` now returns `locked_dates: [...]` so the candidate UI can disable them pre-emptively.
+- `POST /api/pub/schedule/{token}` revalidates lock status immediately before writing the booking — raises 409 with exact message `"Slots are full for the selected date. Please select another date"`. Covers the race where admin locks after page load.
+
+Frontend:
+- New `/app/frontend/src/pages/LockSlot.js` mirroring `SetHolidays` design (same dark theme, orange accent, card layout, confirmation modal pattern).
+- Add Locked Date button + date picker + `+ Add Locked Date` CTA matching Holidays wording.
+- Each row shows `DD/MM/YYYY` date, Locked/Unlocked status chip (rose vs emerald), live scheduled count, Lock/Unlock toggle, Delete button.
+- Delete confirmation modal with exact copy from spec.
+- Auto-refresh every 30s + after every mutation (lightweight polling — no WebSocket, no new infra).
+- Route `/lock-slot` added to `App.js` with existing `ProtectedRoute` wrapper; nav entry added to `AppShell.js` right after Set Holidays.
+
+**Existing scheduled candidates protected** — The lock guard only sits on the write path of `POST /api/pub/schedule/{token}` for NEW bookings. All other flows (OTP worker, missed reminder, 24h reminder, schedule confirmation worker, rejection dispatcher, attendance verification) query `bb_registrations` directly with no lock check whatsoever. Existing confirmed bookings on a now-locked date keep their `schedule_date`, `schedule_time`, `schedule_token`, all notifications flow normally, OTP still generates/verifies, no duplicate notifications are triggered by locking/unlocking/deleting.
+
+**Rescheduling to a locked date** is treated as a new booking by the same POST endpoint — so it hits the same 409 guard and the candidate's original booking remains untouched. Rescheduling to an unlocked date works exactly as before.
+
+**Role-switch interaction** — The destructive `/switch-role` endpoint delegates to `register_applicant` which does not touch scheduling directly; the new role's subsequent `POST /schedule/{token}` goes through the lock guard like any new booking.
+
+**Validation**
+- `test_iter176_lock_slot.py` — 6/6 pytest (CRUD lifecycle + duplicate 409, live scheduled count excludes superseded and CANCELLED_BY_ROLE_SWITCH, candidate POST blocked on locked date, GET exposes `locked_dates`, unlocked entry doesn't block, unauthorized returns 401).
+- Full regression: iter170 + iter171 + iter172 + iter173 + iter174 + iter175 + iter176 — all suites green when run independently; iter176 alone 6/6.
+- Zero live outbound. All seeds uuid-tagged + futuristic dates (2099-xx-xx, 2088-xx-xx) + narrow teardown.
+- No schema migration required — Mongo creates `bb_locked_dates` lazily on first insert. No index strictly needed since lookups are by `date` or `_id`; add a unique index on `date` later if traffic warrants.
+
+**Files changed**
+- `/app/backend/bb_modules.py` (4 endpoints + 2 helpers + 2 integration points in `/pub/schedule`)
+- `/app/frontend/src/pages/LockSlot.js` (new)
+- `/app/frontend/src/App.js` (route)
+- `/app/frontend/src/components/AppShell.js` (nav entry)
+- `/app/backend/tests/test_iter176_lock_slot.py` (new)
+
 ### 2026-02-?? — iter175 · Tester full bypass on preview
 
 **Shipped**

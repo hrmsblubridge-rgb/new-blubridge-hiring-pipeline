@@ -29,6 +29,7 @@ const NAV = [
     { label: 'Create Job Openings', icon: FolderOpen, path: '/job-openings' },
     { label: 'College Drives', icon: GraduationCap, path: '/college-schedules' },
     { label: 'Set Holidays', icon: CalendarBlank, path: '/set-holidays' },
+    { label: 'Lock Slot', icon: CalendarBlank, path: '/lock-slot' },
     { label: 'Team Score', icon: Users, path: '/team-score' },
     { label: 'Verify Applicant OTP', icon: ShieldCheck, path: '/verify-otp' },
     { label: 'AI Calling', icon: PhoneCall, path: '/ai-calling' },

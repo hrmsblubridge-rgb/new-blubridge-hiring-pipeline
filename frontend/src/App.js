@@ -17,6 +17,7 @@ import InterviewReports from "./pages/InterviewReports";
 import UpdateScores from "./pages/UpdateScores";
 import JobOpenings from "./pages/JobOpenings";
 import SetHolidays from "./pages/SetHolidays";
+import LockSlot from "./pages/LockSlot";
 import VerifyOTP from "./pages/VerifyOTP";
 import PublicRegistration from "./pages/PublicRegistration";
 import InterviewSchedule from "./pages/InterviewSchedule";
@@ -65,6 +66,7 @@ function App() {
                         <Route path="/update-scores" element={<ProtectedRoute><UpdateScores /></ProtectedRoute>} />
                         <Route path="/job-openings" element={<ProtectedRoute><JobOpenings /></ProtectedRoute>} />
                         <Route path="/set-holidays" element={<ProtectedRoute><SetHolidays /></ProtectedRoute>} />
+                        <Route path="/lock-slot" element={<ProtectedRoute><LockSlot /></ProtectedRoute>} />
                         <Route path="/verify-otp" element={<ProtectedRoute><VerifyOTP /></ProtectedRoute>} />
                         <Route path="/college-schedules" element={<ProtectedRoute><CollegeSchedules /></ProtectedRoute>} />
                         <Route path="/candidate-journey" element={<ProtectedRoute><CandidateJourney /></ProtectedRoute>} />
