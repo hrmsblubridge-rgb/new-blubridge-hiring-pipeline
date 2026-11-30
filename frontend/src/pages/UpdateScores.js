@@ -85,7 +85,8 @@ export default function UpdateScores() {
         filterRefs.current = { filterName, filterEmail, filterPhone };
     }, [filterName, filterEmail, filterPhone]);
     // iter177 — Re-fetch when the status dropdown changes.
-    useEffect(() => { setPage(1); fetchApplicants(1, pageSize, sort); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [filterStatus]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    useEffect(() => { setPage(1); fetchApplicants(1, pageSize, sort); }, [filterStatus]);
 
     const fetchApplicants = useCallback(async (pg = 1, sz = 100, sortState = null) => {
         setLoading(true);
@@ -104,7 +105,8 @@ export default function UpdateScores() {
             setTotal(r.data.total || 0);
         } catch { toast.error('Failed to load'); }
         finally { setLoading(false); }
-    }, [startDate, endDate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [startDate, endDate, filterStatus]);
 
     // iter145 — Lazy-fetch the combo-box dropdown options ONLY when the
     // recruiter focuses one of the inputs for the first time. Backend
