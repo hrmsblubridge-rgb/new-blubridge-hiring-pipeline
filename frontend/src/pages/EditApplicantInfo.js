@@ -61,11 +61,16 @@ export default function EditApplicantInfo() {
     // iter177.3 — Job roles list for the Form Type dropdown. Loaded once
     // on mount and reused in edit mode.
     const [jobRoles, setJobRoles] = useState([]);
+    // iter177.3 — Form Type options (College Placement / HR Referral / LinkedIn / …)
+    const [formTypes, setFormTypes] = useState([]);
 
     useEffect(() => {
         axios.get(`${API}/api/bb/job-roles`, { params: { active_only: true }, withCredentials: true })
             .then(r => setJobRoles((r.data?.roles || []).map(x => x.name).filter(Boolean)))
             .catch(() => setJobRoles([]));
+        axios.get(`${API}/api/bb/form-types`, { withCredentials: true })
+            .then(r => setFormTypes((r.data?.form_types || []).map(x => x.name).filter(Boolean)))
+            .catch(() => setFormTypes([]));
     }, []);
 
     const resetAll = () => { setQuery(''); setApplicant(null); setEditing(false); setForm({}); };
@@ -103,6 +108,7 @@ export default function EditApplicantInfo() {
             degree: applicant.degree || '',
             course: applicant.course || '',
             job_role: applicant.job_role || '',
+            form_type_name: applicant.form_type_name || '',
             status: applicant.status || '',
             schedule_date: (applicant.schedule_date || '').slice(0, 10),
             schedule_time: hmsToSlot(applicant.schedule_time || '') || applicant.schedule_time || '',
@@ -212,17 +218,17 @@ export default function EditApplicantInfo() {
                                     <Field label="Course" testid="ea-course" render={() => editing
                                         ? <input value={form.course || ''} onChange={e => setForm(s => ({ ...s, course: e.target.value }))} data-testid="ea-input-course" className="w-full bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm" />
                                         : (applicant.course || '—')} />
-                                    <Field label="Form Type" testid="ea-job-role" render={() => editing
-                                        ? <select value={form.job_role || ''} onChange={e => setForm(s => ({ ...s, job_role: e.target.value }))}
-                                            data-testid="ea-input-job-role"
+                                    <Field label="Form Type" testid="ea-form-type" render={() => editing
+                                        ? <select value={form.form_type_name || ''} onChange={e => setForm(s => ({ ...s, form_type_name: e.target.value }))}
+                                            data-testid="ea-input-form-type"
                                             className="bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm">
                                             <option value="">—</option>
-                                            {/* include current role even if it's inactive / missing from list */}
-                                            {(jobRoles.includes(applicant.job_role) || !applicant.job_role ? jobRoles : [applicant.job_role, ...jobRoles]).map(r => (
+                                            {/* include current value even if it's no longer in bb_form_types */}
+                                            {(formTypes.includes(applicant.form_type_name) || !applicant.form_type_name ? formTypes : [applicant.form_type_name, ...formTypes]).map(r => (
                                                 <option key={r} value={r}>{r}</option>
                                             ))}
                                           </select>
-                                        : (applicant.job_role || '—')} />
+                                        : (applicant.form_type_name || '—')} />
                                     <Field label="Status" testid="ea-status" render={() => editing
                                         ? <select value={form.status || ''} onChange={e => setForm(s => ({ ...s, status: e.target.value }))} data-testid="ea-input-status" className="bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm">
                                             {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}

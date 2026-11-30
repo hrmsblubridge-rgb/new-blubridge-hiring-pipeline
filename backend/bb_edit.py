@@ -137,6 +137,13 @@ async def edit_lookup(reg_id: str, request: Request):
         "degree": reg.get("degree") or "",
         "course": reg.get("course") or "",
         "job_role": reg.get("job_role") or "",
+        # iter177.3 — Form Type = the hiring-form category label (e.g.
+        # "College Placement Form", "Hr Referral Form", "Linked-In Form").
+        # Stored on the registration row as `form_type_name` with a
+        # downstream mirror into `hr_team` (iter67 HR Team Fix). Prefer
+        # form_type_name for the editable surface; fall back to hr_team
+        # for legacy rows where only hr_team was ever populated.
+        "form_type_name": (reg.get("form_type_name") or reg.get("hr_team") or ""),
         "status": reg.get("status") or "",
         "schedule_date": (reg.get("schedule_date") or "") or "",
         "schedule_time": (reg.get("schedule_time") or "") or "",
@@ -157,7 +164,8 @@ class EditApplicantBody(BaseModel):
     year_of_graduation: Optional[int] = None
     degree: Optional[str] = None
     course: Optional[str] = None
-    job_role: Optional[str] = None       # iter177.3 — editable Form Type
+    job_role: Optional[str] = None       # NOT user-editable in Edit module (iter177.3)
+    form_type_name: Optional[str] = None # iter177.3 — editable Form Type
     status: Optional[str] = None
     schedule_date: Optional[str] = None   # YYYY-MM-DD or ""
     schedule_time: Optional[str] = None   # HH:MM(:SS)? or ""
@@ -225,19 +233,26 @@ async def edit_update(reg_id: str, body: EditApplicantBody, request: Request):
         updates["course"] = body.course.strip()
         pd_updates["course"] = body.course.strip()
         _track("course", reg.get("course") or "", body.course.strip())
-    # iter177.3 — Form Type (job_role) edit. Updates bb_registrations +
-    # pipeline_data so Manual OTP Verify, Manual Applicant Alerts,
-    # Candidate Journey and Interview Reports all reflect the new role on
-    # their next read. Role-switch cascade (bb_role_switches audit,
-    # replace-active-application) is NOT triggered — this is a direct
-    # metadata correction, not a role switch by the candidate.
-    if body.job_role is not None and body.job_role.strip() != (reg.get("job_role") or ""):
-        new_role = body.job_role.strip()
-        if not new_role:
-            raise HTTPException(400, "Form Type / Job Role cannot be empty")
-        updates["job_role"] = new_role
-        pd_updates["job_role"] = new_role
-        _track("job_role", reg.get("job_role") or "", new_role)
+    # iter177.3 — Form Type (form_type_name) edit. Form Type = the hiring
+    # form CATEGORY (College Placement Form / Hr Referral Form /
+    # Linked-In Form / Naukri Form / NIRF College Premium Link Form).
+    # We validate the new value against `bb_form_types.name` and update
+    # BOTH `form_type_name` and the mirrored `hr_team` (iter67) on
+    # bb_registrations + pipeline_data so Manual OTP Verify, Candidate
+    # Journey, Manual Alerts and reports pick up the new label on next
+    # read. No role-switch / notification is triggered.
+    if body.form_type_name is not None and body.form_type_name.strip() != (reg.get("form_type_name") or reg.get("hr_team") or ""):
+        new_ft = body.form_type_name.strip()
+        if not new_ft:
+            raise HTTPException(400, "Form Type cannot be empty")
+        ft_doc = await _db.bb_form_types.find_one({"name": new_ft}, {"_id": 1})
+        if not ft_doc:
+            raise HTTPException(400, f"Form Type '{new_ft}' not found in bb_form_types")
+        updates["form_type_name"] = new_ft
+        updates["hr_team"] = new_ft
+        pd_updates["form_type_name"] = new_ft
+        pd_updates["hr_team"] = new_ft
+        _track("form_type_name", (reg.get("form_type_name") or reg.get("hr_team") or ""), new_ft)
 
     # ── Email / Phone change — duplicate-identity guard ──
     new_email = _norm_email(body.email) if body.email is not None else None
