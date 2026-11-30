@@ -58,6 +58,15 @@ export default function EditApplicantInfo() {
     const [editing, setEditing] = useState(false);
     const [saving, setSaving] = useState(false);
     const [form, setForm] = useState({});
+    // iter177.3 — Job roles list for the Form Type dropdown. Loaded once
+    // on mount and reused in edit mode.
+    const [jobRoles, setJobRoles] = useState([]);
+
+    useEffect(() => {
+        axios.get(`${API}/api/bb/job-roles`, { params: { active_only: true }, withCredentials: true })
+            .then(r => setJobRoles((r.data?.roles || []).map(x => x.name).filter(Boolean)))
+            .catch(() => setJobRoles([]));
+    }, []);
 
     const resetAll = () => { setQuery(''); setApplicant(null); setEditing(false); setForm({}); };
 
@@ -93,6 +102,7 @@ export default function EditApplicantInfo() {
             year_of_graduation: applicant.year_of_graduation ?? '',
             degree: applicant.degree || '',
             course: applicant.course || '',
+            job_role: applicant.job_role || '',
             status: applicant.status || '',
             schedule_date: (applicant.schedule_date || '').slice(0, 10),
             schedule_time: hmsToSlot(applicant.schedule_time || '') || applicant.schedule_time || '',
@@ -122,7 +132,7 @@ export default function EditApplicantInfo() {
         finally { setSaving(false); }
     };
 
-    const STATUSES = applicant?.allowed_statuses || ['Interview Not Scheduled', 'Interview Scheduled', 'Attended', 'Not Attended', 'Rejected'];
+    const STATUSES = applicant?.allowed_statuses || ['Interview Not Scheduled', 'Interview Scheduled', 'Attended', 'Not Attended', 'Shortlisted', 'On Hold', 'Selected', 'Rejected'];
 
     return (
         <div className="min-h-screen" data-testid="edit-applicant-page">
@@ -202,6 +212,17 @@ export default function EditApplicantInfo() {
                                     <Field label="Course" testid="ea-course" render={() => editing
                                         ? <input value={form.course || ''} onChange={e => setForm(s => ({ ...s, course: e.target.value }))} data-testid="ea-input-course" className="w-full bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm" />
                                         : (applicant.course || '—')} />
+                                    <Field label="Form Type" testid="ea-job-role" render={() => editing
+                                        ? <select value={form.job_role || ''} onChange={e => setForm(s => ({ ...s, job_role: e.target.value }))}
+                                            data-testid="ea-input-job-role"
+                                            className="bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm">
+                                            <option value="">—</option>
+                                            {/* include current role even if it's inactive / missing from list */}
+                                            {(jobRoles.includes(applicant.job_role) || !applicant.job_role ? jobRoles : [applicant.job_role, ...jobRoles]).map(r => (
+                                                <option key={r} value={r}>{r}</option>
+                                            ))}
+                                          </select>
+                                        : (applicant.job_role || '—')} />
                                     <Field label="Status" testid="ea-status" render={() => editing
                                         ? <select value={form.status || ''} onChange={e => setForm(s => ({ ...s, status: e.target.value }))} data-testid="ea-input-status" className="bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm">
                                             {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}

@@ -37,15 +37,24 @@ edit_router = APIRouter(prefix="/api/bb/edit-applicant", tags=["EditApplicant"])
 _db = None
 _auth_fn = None
 
-# Status values exposed by the Edit UI (recruitment attendance axis — not
-# the assessment axis handled in Update Applicants Scores).
-EDIT_STATUS_VALUES = [
+# Status values exposed by the Edit UI. Two axes are collapsed into a
+# single dropdown:
+#   • Recruitment attendance axis — written to bb_registrations.status +
+#     pipeline_data.status (same cascades as walk-in verify / admin-revoke).
+#   • Assessment axis (Shortlisted / On Hold / Selected / Rejected) —
+#     written to bb_applicant_updates.status + mirrored to
+#     pipeline_data.result_status (same shape as /applicant-score PUT).
+# Rejected sits on BOTH axes — we honour whichever axis the current row
+# currently lives on (defaults to assessment if the row has any prior
+# result_status, else recruitment).
+RECRUITMENT_STATUS_VALUES = [
     "Interview Not Scheduled",
     "Interview Scheduled",
     "Attended",
     "Not Attended",
-    "Rejected",
 ]
+ASSESSMENT_STATUS_VALUES = ["Shortlisted", "On Hold", "Selected", "Rejected"]
+EDIT_STATUS_VALUES = RECRUITMENT_STATUS_VALUES + ASSESSMENT_STATUS_VALUES
 
 
 def init_edit(db, auth_fn):
@@ -148,6 +157,7 @@ class EditApplicantBody(BaseModel):
     year_of_graduation: Optional[int] = None
     degree: Optional[str] = None
     course: Optional[str] = None
+    job_role: Optional[str] = None       # iter177.3 — editable Form Type
     status: Optional[str] = None
     schedule_date: Optional[str] = None   # YYYY-MM-DD or ""
     schedule_time: Optional[str] = None   # HH:MM(:SS)? or ""
@@ -215,6 +225,19 @@ async def edit_update(reg_id: str, body: EditApplicantBody, request: Request):
         updates["course"] = body.course.strip()
         pd_updates["course"] = body.course.strip()
         _track("course", reg.get("course") or "", body.course.strip())
+    # iter177.3 — Form Type (job_role) edit. Updates bb_registrations +
+    # pipeline_data so Manual OTP Verify, Manual Applicant Alerts,
+    # Candidate Journey and Interview Reports all reflect the new role on
+    # their next read. Role-switch cascade (bb_role_switches audit,
+    # replace-active-application) is NOT triggered — this is a direct
+    # metadata correction, not a role switch by the candidate.
+    if body.job_role is not None and body.job_role.strip() != (reg.get("job_role") or ""):
+        new_role = body.job_role.strip()
+        if not new_role:
+            raise HTTPException(400, "Form Type / Job Role cannot be empty")
+        updates["job_role"] = new_role
+        pd_updates["job_role"] = new_role
+        _track("job_role", reg.get("job_role") or "", new_role)
 
     # ── Email / Phone change — duplicate-identity guard ──
     new_email = _norm_email(body.email) if body.email is not None else None
@@ -258,80 +281,119 @@ async def edit_update(reg_id: str, body: EditApplicantBody, request: Request):
         pd_updates["schedule_time"] = new_stime
         _track("schedule_time", reg.get("schedule_time") or "", new_stime)
 
-    # ── Status transitions (attendance axis) ──
+    # ── Status transitions ──
+    #   • Recruitment axis (Interview Not Scheduled, Interview Scheduled,
+    #     Attended, Not Attended) → cascades on bb_registrations + mirror.
+    #   • Assessment axis (Shortlisted, On Hold, Selected, Rejected) →
+    #     writes to bb_applicant_updates + pipeline_data.result_status,
+    #     same as /applicant-score PUT. Rejected is axis-aware: if the
+    #     row already carries a result_status (assessment history), we
+    #     treat Rejected as an assessment update; otherwise recruitment.
     new_status = (body.status or "").strip() if body.status is not None else None
-    if new_status and new_status != (reg.get("status") or ""):
+    assessment_update_done = False
+    if new_status:
         if new_status not in EDIT_STATUS_VALUES:
             raise HTTPException(400, f"Status must be one of: {', '.join(EDIT_STATUS_VALUES)}")
-        updates["status"] = new_status
-        pd_updates["status"] = new_status
-        _track("status", reg.get("status") or "", new_status)
 
-        currently_verified = reg.get("otp_verified") in (True, "1", 1)
-        if new_status == "Attended" and not currently_verified:
-            # Mirror walk-in verification
-            updates.update({
-                "otp_verified": True,
-                "otp_state": "active",
-                "otp_verified_source": "ADMIN_EDIT_VERIFIED",
-                "otp_verified_at": now_iso,
-                "otp_verified_by_username": actor,
-                "reversal_marker": False,
-                # Suppress no-show follow-up for this schedule_token.
-                "missed_marked": False,
-                "missed_reminder_wa_sent": True,
-                "missed_reminder_email_sent": True,
-            })
-            pd_updates["otp_verified"] = "1"
-        elif new_status in ("Not Attended", "Interview Scheduled") and currently_verified:
-            # Mirror admin-revoke reversal + restore follow-up eligibility
-            updates.update({
-                "otp_verified": False,
-                "otp_state": "reversed",
-                "reversal_marker": True,
-                "reversal_marker_at": now_iso,
-                # Restore no-show follow-up eligibility (worker re-evaluates)
-                "missed_marked": False,
-                "missed_reminder_wa_sent": False,
-                "missed_reminder_email_sent": False,
-                "missed_reminder_token": "",
-                "missed_reminder_sent_at": "",
-            })
-            pd_updates["otp_verified"] = ""
-            pd_updates["reversal_marker"] = True
-        elif new_status == "Interview Not Scheduled":
-            # Clear schedule + invalidate OTP for this version
-            updates.update({
-                "schedule_date": "",
-                "schedule_time": "",
-                "otp": None,
-                "otp_verified": False,
-                "otp_state": "reversed",
-                "missed_marked": False,
-                "missed_reminder_wa_sent": False,
-                "missed_reminder_email_sent": False,
-                "missed_reminder_token": "",
-            })
-            pd_updates["schedule_date"] = ""
-            pd_updates["schedule_time"] = ""
-            pd_updates["otp_verified"] = ""
-        elif new_status == "Rejected":
-            # Preserve attendance history; mark status only.
-            updates["is_shortlisted"] = False
+        on_assessment_axis = new_status in ASSESSMENT_STATUS_VALUES
+        if new_status == "Rejected":
+            # Honour the axis the row already lives on.
+            has_prior_assessment = bool(
+                await _db.bb_applicant_updates.find_one(
+                    {"email": (reg.get("email") or "").lower()},
+                    {"_id": 1, "status": 1},
+                )
+            )
+            on_assessment_axis = has_prior_assessment
 
-    # Contradictory combo guard
+        if on_assessment_axis:
+            # Write to bb_applicant_updates + mirror result_status to
+            # pipeline_data, matching the /applicant-score PUT contract.
+            _em = (reg.get("email") or "").strip().lower()
+            if not _em:
+                raise HTTPException(400, "Email is required on the applicant row to set an assessment status")
+            await _db.bb_applicant_updates.update_one(
+                {"email": _em},
+                {"$set": {"email": _em, "status": new_status,
+                          "updated_at": now_iso}},
+                upsert=True,
+            )
+            # pipeline_data.result_status by email OR phone
+            _ph = (reg.get("phone") or "").strip()
+            clauses = [{"email": _em}]
+            if _ph:
+                import re as _re
+                clauses.append({"phone": {"$regex": f"{_re.escape(_ph[-10:])}$"}})
+            await _db.pipeline_data.update_many(
+                {"$or": clauses},
+                {"$set": {"result_status": new_status,
+                          "result_status_updated_at": now_iso}},
+            )
+            _track("assessment_status", "", new_status)
+            assessment_update_done = True
+        elif new_status != (reg.get("status") or ""):
+            updates["status"] = new_status
+            pd_updates["status"] = new_status
+            _track("status", reg.get("status") or "", new_status)
+
+            currently_verified = reg.get("otp_verified") in (True, "1", 1)
+            if new_status == "Attended" and not currently_verified:
+                # Mirror walk-in verification
+                updates.update({
+                    "otp_verified": True,
+                    "otp_state": "active",
+                    "otp_verified_source": "ADMIN_EDIT_VERIFIED",
+                    "otp_verified_at": now_iso,
+                    "otp_verified_by_username": actor,
+                    "reversal_marker": False,
+                    "missed_marked": False,
+                    "missed_reminder_wa_sent": True,
+                    "missed_reminder_email_sent": True,
+                })
+                pd_updates["otp_verified"] = "1"
+            elif new_status in ("Not Attended", "Interview Scheduled") and currently_verified:
+                updates.update({
+                    "otp_verified": False,
+                    "otp_state": "reversed",
+                    "reversal_marker": True,
+                    "reversal_marker_at": now_iso,
+                    "missed_marked": False,
+                    "missed_reminder_wa_sent": False,
+                    "missed_reminder_email_sent": False,
+                    "missed_reminder_token": "",
+                    "missed_reminder_sent_at": "",
+                })
+                pd_updates["otp_verified"] = ""
+                pd_updates["reversal_marker"] = True
+            elif new_status == "Interview Not Scheduled":
+                updates.update({
+                    "schedule_date": "",
+                    "schedule_time": "",
+                    "otp": None,
+                    "otp_verified": False,
+                    "otp_state": "reversed",
+                    "missed_marked": False,
+                    "missed_reminder_wa_sent": False,
+                    "missed_reminder_email_sent": False,
+                    "missed_reminder_token": "",
+                })
+                pd_updates["schedule_date"] = ""
+                pd_updates["schedule_time"] = ""
+                pd_updates["otp_verified"] = ""
+
+    # Contradictory combo guard (recruitment axis only)
     if new_status == "Interview Scheduled":
         combined_date = new_sdate if new_sdate is not None else (reg.get("schedule_date") or "")
         combined_time = new_stime if new_stime is not None else (reg.get("schedule_time") or "")
         if not combined_date or not combined_time:
             raise HTTPException(400, "Interview Scheduled requires both schedule_date and schedule_time")
-    if new_status == "Attended":
+    if new_status == "Attended" and new_status not in ASSESSMENT_STATUS_VALUES:
         combined_date = new_sdate if new_sdate is not None else (reg.get("schedule_date") or "")
         combined_time = new_stime if new_stime is not None else (reg.get("schedule_time") or "")
         if not combined_date or not combined_time:
             raise HTTPException(400, "Attended requires a valid schedule_date and schedule_time")
 
-    if not updates:
+    if not updates and not assessment_update_done:
         return {"success": True, "changed": 0, "message": "No changes to save."}
 
     updates["last_update"] = now_iso
