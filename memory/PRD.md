@@ -58,6 +58,42 @@ Frontend:
 - `/app/frontend/src/components/AppShell.js` (nav entry)
 - `/app/backend/tests/test_iter176_lock_slot.py` (new)
 
+### 2026-02-?? — iter177.1 · Testers bypass Lock Slot
+
+The user needs QA testers (authorised `bb_test_credentials` rows) to be able
+to schedule interviews on admin-locked dates without having to unlock them.
+
+**Changes in `bb_modules.py`**
+- `GET /api/pub/schedule/{token}` — resolves the registration's email / phone,
+  checks `bb_test_credentials`, and returns `locked_dates: []` for testers so
+  the UI never disables any date for them. Non-testers still receive the
+  real locked-date list.
+- `POST /api/pub/schedule/{token}` — identical tester resolution. If the
+  token's registration belongs to a tester, the lock guard is skipped;
+  otherwise the 409 `"Slots are full for the selected date. Please select
+  another date"` still fires.
+
+All other restrictions (Sunday, holiday, past-slot, Chennai availability,
+OTP re-schedule block) remain enforced for testers — only the Lock Slot
+gate is bypassed.
+
+**Validation**
+- New `test_iter177_all_six_reqs.py::test_req7_tester_bypasses_locked_date`
+  seeds a tester + non-tester on the same locked date and asserts tester
+  GET returns no locked_dates, tester POST doesn't hit the lock, non-tester
+  GET shows the locked date, non-tester POST 409s with the spec message.
+- iter176 tests were updated to use synthetic non-tester emails
+  (`it176-nontester-*`) so they continue to verify the standard
+  candidate path.
+- pytest totals: iter176 6/6 + iter177 11/11 = **17/17 green**.
+- Preview DB temporarily switched to `hiring_ai_testing` and restored to
+  `hr_analytics` after the run.
+
+**Files changed**
+- `/app/backend/bb_modules.py` — tester gate in `GET` + `POST /api/pub/schedule/{token}`.
+- `/app/backend/tests/test_iter177_all_six_reqs.py` — new test.
+- `/app/backend/tests/test_iter176_lock_slot.py` — use synthetic non-tester emails.
+
 ### 2026-02-?? — iter177 · Six-requirement bundle (Edit Applicant / Undo / Walk-in / Shortlisted / Modules sync / Tester)
 
 **Shipped (all six requirements landed as one atomic batch)**

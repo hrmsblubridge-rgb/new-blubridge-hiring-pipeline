@@ -6806,10 +6806,25 @@ async def get_schedule_info(token: str):
 
     # iter176 — Expose currently-locked dates to the candidate scheduling
     # UI so it can disable them (defence-in-depth is in POST below).
-    locked_dates_docs = await _db.bb_locked_dates.find(
-        {"is_locked": True}, {"_id": 0, "date": 1},
-    ).to_list(None)
-    locked_dates = sorted({(d.get("date") or "") for d in locked_dates_docs if d.get("date")})
+    # iter177.1 — Authorised testers (email OR phone listed in
+    # `bb_test_credentials`) are exempt from the lock constraint, so we
+    # return an empty list to the UI — no dates appear disabled for them.
+    reg_email = (reg.get("email") or "").strip().lower()
+    reg_phone = (reg.get("phone") or "").strip()
+    tester_doc = None
+    if reg_email or reg_phone:
+        tester_doc = await _db.bb_test_credentials.find_one(
+            {"$or": [{"email": reg_email}, {"phone": reg_phone}]},
+            {"_id": 1},
+        )
+    is_tester = bool(tester_doc)
+    if is_tester:
+        locked_dates: list = []
+    else:
+        locked_dates_docs = await _db.bb_locked_dates.find(
+            {"is_locked": True}, {"_id": 0, "date": 1},
+        ).to_list(None)
+        locked_dates = sorted({(d.get("date") or "") for d in locked_dates_docs if d.get("date")})
 
     # Prefer pipeline_data (HR source-of-truth). Match by email OR phone.
     pd_doc = None
@@ -6923,7 +6938,20 @@ async def schedule_interview(token: str, data: ScheduleBody):
     # the booking, re-check the lock status. Covers the race where an
     # admin locks a date AFTER the scheduling page has loaded but BEFORE
     # the candidate POSTs. Deterministic, read-your-write single query.
-    if await _is_date_locked(data.date.strip()):
+    # iter177.1 — Authorised testers (email OR phone in
+    # `bb_test_credentials`) bypass the lock so QA can schedule into
+    # intentionally-locked dates without unlocking live admin state.
+    reg_for_tester = await _db.bb_registrations.find_one(
+        {"schedule_token": token}, {"email": 1, "phone": 1},
+    ) or {}
+    _em = (reg_for_tester.get("email") or "").strip().lower()
+    _ph = (reg_for_tester.get("phone") or "").strip()
+    _tester = False
+    if _em or _ph:
+        _tester = bool(await _db.bb_test_credentials.find_one(
+            {"$or": [{"email": _em}, {"phone": _ph}]}, {"_id": 1},
+        ))
+    if not _tester and await _is_date_locked(data.date.strip()):
         raise HTTPException(
             status_code=409,
             detail="Slots are full for the selected date. Please select another date",

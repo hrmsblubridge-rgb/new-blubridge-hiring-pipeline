@@ -299,3 +299,77 @@ def test_req6_tester_preview_returns_none_for_authorized_tester():
     c.close()
     assert r.status_code == 200
     assert r.json()["scenario"] == "none"
+
+
+# ── Req 7 (iter177.1) — Testers bypass the Lock Slot date constraint ──────
+def test_req7_tester_bypasses_locked_date():
+    """Authorised testers must be able to schedule onto a locked date.
+    - GET /pub/schedule returns empty locked_dates for the tester.
+    - POST /pub/schedule succeeds even when the chosen date IS locked.
+    - A non-tester on the same locked date still gets the 409.
+    """
+    c = MongoClient(MONGO_URL); db = c[DB_NAME]
+    # 1) Admin-lock a far-future date
+    lock_date = "2099-11-20"
+    lr = requests.post(f"{BASE}/api/bb/locked-dates",
+                       json={"date": lock_date}, headers=_hdr(), timeout=30)
+    assert lr.status_code in (200, 201), lr.text
+
+    # 2) Seed a tester credential + a registration whose email matches
+    tc_email = f"it177-tester-{uuid.uuid4().hex[:6]}@test.invalid"
+    tc_phone = "9" + str(uuid.uuid4().int)[:9]
+    db.bb_test_credentials.insert_one({
+        "id": uuid.uuid4().hex, "email": tc_email, "phone": tc_phone,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    tester_token = uuid.uuid4().hex
+    db.bb_registrations.insert_one({
+        "full_name": f"IT177 Tester {TAG}", "name": f"IT177 Tester {TAG}",
+        "email": tc_email, "phone": tc_phone, "job_role": "QA",
+        "status": "Interview Not Scheduled", "is_shortlisted": True,
+        "schedule_token": tester_token, "schedule_date": "", "schedule_time": "",
+        "otp_verified": False, "superseded": False,
+        "chennai_availability_latest": True,
+        "registered_at": datetime.now(timezone.utc).isoformat(),
+        "_it177_tag": TAG,
+    })
+    # 3) Seed a NON-tester registration with its own schedule_token
+    non_tester_email = f"it177-nontester-{uuid.uuid4().hex[:6]}@test.invalid"
+    non_tester_phone = "9" + str(uuid.uuid4().int)[:9]
+    nontester_token = uuid.uuid4().hex
+    db.bb_registrations.insert_one({
+        "full_name": f"IT177 NonTester {TAG}", "name": f"IT177 NonTester {TAG}",
+        "email": non_tester_email, "phone": non_tester_phone, "job_role": "QA",
+        "status": "Interview Not Scheduled", "is_shortlisted": True,
+        "schedule_token": nontester_token, "schedule_date": "", "schedule_time": "",
+        "otp_verified": False, "superseded": False,
+        "chennai_availability_latest": True,
+        "registered_at": datetime.now(timezone.utc).isoformat(),
+        "_it177_tag": TAG,
+    })
+    c.close()
+
+    try:
+        # (a) GET returns NO locked_dates for the tester
+        g_tester = requests.get(f"{BASE}/api/pub/schedule/{tester_token}", timeout=30)
+        assert g_tester.status_code == 200, g_tester.text
+        assert g_tester.json().get("locked_dates", []) == []
+        # (b) GET returns the locked date for the non-tester
+        g_nt = requests.get(f"{BASE}/api/pub/schedule/{nontester_token}", timeout=30)
+        assert g_nt.status_code == 200
+        assert lock_date in g_nt.json().get("locked_dates", [])
+        # (c) POST on the locked date — tester must NOT hit the lock guard.
+        # (A different precondition like Chennai-availability may still 409;
+        # we only assert the lock message is absent.)
+        p_tester = requests.post(f"{BASE}/api/pub/schedule/{tester_token}",
+                                  json={"date": lock_date, "time": "10:00:00"}, timeout=30)
+        assert "Slots are full" not in (p_tester.json().get("detail") or ""), p_tester.text
+        # (d) POST on the SAME locked date 409s for the non-tester
+        p_nt = requests.post(f"{BASE}/api/pub/schedule/{nontester_token}",
+                              json={"date": lock_date, "time": "10:00:00"}, timeout=30)
+        assert p_nt.status_code == 409
+        assert "Slots are full" in p_nt.json().get("detail", "")
+    finally:
+        c = MongoClient(MONGO_URL); db = c[DB_NAME]
+        db.bb_test_credentials.delete_one({"email": tc_email})
+        c.close()

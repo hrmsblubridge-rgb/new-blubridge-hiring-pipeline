@@ -100,10 +100,12 @@ def test_candidate_post_schedule_blocked_on_locked_date():
     date = "2099-12-01"
     _create(date)
     # seed a candidate row to generate a valid schedule_token
+    # iter177.1 — use a non-tester email so the lock guard DOES apply.
     c = MongoClient(MONGO_URL); db = c[DB_NAME]
     tok = f"it176tok_{TAG}"
     db.bb_registrations.insert_one({
-        "email": "rishi.nayak@blubridge.com", "phone": "9443109903",
+        "email": f"it176-nontester-{TAG}@example.test",
+        "phone": f"910000{int(TAG[:4], 16) % 10000:04d}",
         "schedule_token": tok, "is_shortlisted": True,
         "chennai_availability_latest": True,
         "job_role": "AI & ML Engineer",
@@ -123,7 +125,8 @@ def test_candidate_get_schedule_exposes_locked_dates():
     c = MongoClient(MONGO_URL); db = c[DB_NAME]
     tok = f"it176tok2_{TAG}"
     db.bb_registrations.insert_one({
-        "email": "rishi.nayak@blubridge.com", "phone": "9443109903",
+        "email": f"it176-nontester2-{TAG}@example.test",
+        "phone": f"920000{int(TAG[:4], 16) % 10000:04d}",
         "schedule_token": tok, "is_shortlisted": True,
         "chennai_availability_latest": True,
         "job_role": "AI & ML Engineer", "full_name": "Rishi",
@@ -147,7 +150,8 @@ def test_unlocked_date_entry_does_not_block():
     c = MongoClient(MONGO_URL); db = c[DB_NAME]
     tok = f"it176tok3_{TAG}"
     db.bb_registrations.insert_one({
-        "email": "rishi.nayak@blubridge.com", "phone": "9443109903",
+        "email": f"it176-nontester3-{TAG}@example.test",
+        "phone": f"930000{int(TAG[:4], 16) % 10000:04d}",
         "schedule_token": tok, "is_shortlisted": True,
         "chennai_availability_latest": True,
         "job_role": "AI & ML Engineer", "full_name": "Rishi", "_it176_tag": TAG,
