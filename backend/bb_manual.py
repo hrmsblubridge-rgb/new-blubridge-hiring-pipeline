@@ -95,13 +95,17 @@ async def _search_applicants(q: str, limit: int = 25) -> list:
     if q.isdigit() and len(q) < 6:
         return []
     safe = re.escape(q)
-    digits = "".join(ch for ch in q if ch.isdigit())
+    # iter177.5 — Only treat the query as a phone search when it is
+    # ENTIRELY digits. Otherwise an email like "kanuripurnasri28@gmail.com"
+    # would extract "28" and match every phone containing "28" — leaking
+    # unrelated candidates into the result set (and risking a wrong card
+    # being surfaced when callers fall back to items[0]).
     clauses = [
         {"name":  {"$regex": safe, "$options": "i"}},
         {"email": {"$regex": safe, "$options": "i"}},
     ]
-    if digits:
-        clauses.append({"phone": {"$regex": re.escape(digits)}})
+    if q.isdigit():
+        clauses.append({"phone": {"$regex": re.escape(q)}})
     cursor = _db.pipeline_data.find(
         {"$or": clauses},
         {"_id": 0, "name": 1, "email": 1, "phone": 1, "job_role": 1,

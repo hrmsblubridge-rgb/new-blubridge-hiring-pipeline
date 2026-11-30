@@ -63,6 +63,41 @@ def init_edit(db, auth_fn):
     _auth_fn = auth_fn
 
 
+# iter177.5 — Exact resolver by email/phone used by the frontend Select
+# flow. This is the ONLY correct way to map a preview-card (email+phone
+# pair from /api/bb/manual/applicant/search, pipeline_data shape) onto
+# the authoritative bb_registrations._id — no regex, no fuzzy match, no
+# array-scan fallback.
+@edit_router.get("/resolve/by-contact")
+async def edit_resolve(request: Request, email: str = Query(""), phone: str = Query("")):
+    await _auth_fn(request)
+    em = _norm_email(email)
+    ph = _norm_phone(phone)
+    if not em and not ph:
+        raise HTTPException(400, "email or phone is required")
+    clauses = []
+    if em:
+        clauses.append({"email": em})
+    if ph:
+        clauses.append({"phone": ph})
+    doc = await _db.bb_registrations.find_one(
+        {"$or": clauses, "superseded": {"$ne": True}},
+        {"_id": 1},
+        sort=[("registered_at", -1)],
+    )
+    if not doc:
+        # Allow superseded as last-resort (still better than returning the
+        # wrong applicant) — surface a 404 if even that is missing.
+        doc = await _db.bb_registrations.find_one(
+            {"$or": clauses},
+            {"_id": 1},
+            sort=[("registered_at", -1)],
+        )
+        if not doc:
+            raise HTTPException(404, "No registration found for that email/phone")
+    return {"id": str(doc["_id"])}
+
+
 # ── Normalisation ─────────────────────────────────────────────────────────
 def _norm_email(v) -> str:
     return (v or "").strip().lower()
@@ -87,14 +122,17 @@ async def edit_search(request: Request, q: str = Query(""), limit: int = Query(2
     if q.isdigit() and len(q) < 6:
         return {"items": [], "truncated": False}
     safe = re.escape(q)
-    digits = "".join(ch for ch in q if ch.isdigit())
+    # iter177.5 — Same leakage guard as bb_manual._search_applicants.
+    # Digits inside an email (…sri28@…) must NOT trigger a phone regex,
+    # otherwise unrelated candidates whose phones happen to contain
+    # those digits would be surfaced and the UI could pick the wrong one.
     clauses = [
         {"full_name": {"$regex": safe, "$options": "i"}},
         {"name": {"$regex": safe, "$options": "i"}},
         {"email": {"$regex": safe, "$options": "i"}},
     ]
-    if digits:
-        clauses.append({"phone": {"$regex": re.escape(digits)}})
+    if q.isdigit():
+        clauses.append({"phone": {"$regex": re.escape(q)}})
     cursor = _db.bb_registrations.find(
         {"$or": clauses, "superseded": {"$ne": True}},
         {"full_name": 1, "name": 1, "email": 1, "phone": 1, "job_role": 1,

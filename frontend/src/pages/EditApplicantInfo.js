@@ -76,18 +76,21 @@ export default function EditApplicantInfo() {
     const resetAll = () => { setQuery(''); setApplicant(null); setEditing(false); setForm({}); };
 
     const selectCard = async (card) => {
-        // ApplicantSearchCards returns a pipeline_data summary (email/phone).
-        // We need the bb_registrations _id, so do a second round-trip to the
-        // dedicated edit search endpoint — same query — and pick the row that
-        // matches the card's email first (then phone).
+        // iter177.5 — Resolve the preview-card (email+phone pair from
+        // /api/bb/manual/applicant/search, pipeline_data shape) to the
+        // authoritative bb_registrations._id via an EXACT-match resolver.
+        // The previous two-step search + array-scan fallback could pick
+        // the wrong candidate when incidental digits in an email caused
+        // the broader regex search to return another applicant first.
         setLoading(true);
         try {
-            const sr = await axios.get(`${API}/api/bb/edit-applicant/search`,
-                { params: { q: card.email || card.phone, limit: 25 }, withCredentials: true });
-            const items = sr.data?.items || [];
-            const match = items.find(i => i.email === card.email) || items.find(i => i.phone === card.phone) || items[0];
-            if (!match) { toast.error('Applicant not found in editable registrations'); return; }
-            const r = await axios.get(`${API}/api/bb/edit-applicant/${match.id}`, { withCredentials: true });
+            const rr = await axios.get(`${API}/api/bb/edit-applicant/resolve/by-contact`, {
+                params: { email: card.email || '', phone: card.phone || '' },
+                withCredentials: true,
+            });
+            const id = rr.data?.id;
+            if (!id) { toast.error('Applicant not found in editable registrations'); return; }
+            const r = await axios.get(`${API}/api/bb/edit-applicant/${id}`, { withCredentials: true });
             setApplicant(r.data);
             setEditing(false);
         } catch (e) { toast.error(e.response?.data?.detail || 'Failed to load'); }
