@@ -468,11 +468,22 @@ async def admin_revoke_attendance(data: AdminRevokeBody, request: Request):
     req_id = str(r.inserted_id)
 
     # Atomic flip with concurrency guard on schedule_version.
+    # iter177.2 — Older rows may not have a `schedule_version` field at
+    # all. In MongoDB, an exact-integer filter does NOT match a missing
+    # field, which was causing a false "Concurrent change detected" 409
+    # on the very first Undo click for legacy bookings. When we derived
+    # `current_sv` from the "or 1" fallback (i.e. the field is absent),
+    # also accept the missing-field case as the same logical version.
+    _sv_clause = {"schedule_version": current_sv}
+    if reg.get("schedule_version") is None:
+        _sv_clause = {"$or": [{"schedule_version": current_sv},
+                               {"schedule_version": {"$exists": False}}]}
     flip = await _db.bb_registrations.update_one(
         {"_id": reg_oid, "otp_verified": {"$in": [True, "1", 1]},
-         "schedule_version": current_sv},
+         **_sv_clause},
         {"$set": {"otp_verified": False, "otp_state": "reversed",
                   "status": "Interview Scheduled",
+                  "schedule_version": current_sv,
                   "reversal_marker": True, "reversal_marker_at": now,
                   "last_update": now}}
     )
