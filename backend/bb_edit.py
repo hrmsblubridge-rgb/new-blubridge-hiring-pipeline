@@ -124,6 +124,25 @@ async def edit_lookup(reg_id: str, request: Request):
     reg = await _db.bb_registrations.find_one({"_id": oid})
     if not reg:
         raise HTTPException(404, "Applicant not found")
+
+    # iter177.4 — Form Type resolution. Each registration row carries
+    # `form_id` pointing at bb_hiring_forms._id, and the hiring-form doc
+    # holds the canonical `form_type_name` (e.g. "College Placement
+    # Form"). Older / direct registrations may ALSO have the label cached
+    # on the row itself (`form_type_name` or legacy `hr_team`). Resolve
+    # in this order: row.form_type_name → row.hr_team → lookup by form_id.
+    form_type_name = (reg.get("form_type_name") or reg.get("hr_team") or "").strip()
+    if not form_type_name and reg.get("form_id"):
+        try:
+            fid = reg["form_id"]
+            form_doc = await _db.bb_hiring_forms.find_one(
+                {"_id": ObjectId(fid) if isinstance(fid, str) else fid},
+                {"form_type_name": 1},
+            )
+            form_type_name = ((form_doc or {}).get("form_type_name") or "").strip()
+        except Exception:
+            form_type_name = ""
+
     return {
         "id": str(reg["_id"]),
         "name": reg.get("full_name") or reg.get("name") or "",
@@ -137,13 +156,10 @@ async def edit_lookup(reg_id: str, request: Request):
         "degree": reg.get("degree") or "",
         "course": reg.get("course") or "",
         "job_role": reg.get("job_role") or "",
-        # iter177.3 — Form Type = the hiring-form category label (e.g.
-        # "College Placement Form", "Hr Referral Form", "Linked-In Form").
-        # Stored on the registration row as `form_type_name` with a
-        # downstream mirror into `hr_team` (iter67 HR Team Fix). Prefer
-        # form_type_name for the editable surface; fall back to hr_team
-        # for legacy rows where only hr_team was ever populated.
-        "form_type_name": (reg.get("form_type_name") or reg.get("hr_team") or ""),
+        # iter177.3/.4 — Form Type = the hiring-form CATEGORY label. Edits
+        # here write `form_type_name` + `hr_team` on the registration +
+        # pipeline_data so downstream modules pick up the new label.
+        "form_type_name": form_type_name,
         "status": reg.get("status") or "",
         "schedule_date": (reg.get("schedule_date") or "") or "",
         "schedule_time": (reg.get("schedule_time") or "") or "",
