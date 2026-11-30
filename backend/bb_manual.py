@@ -264,8 +264,28 @@ async def lookup_applicant(request: Request, email: Optional[str] = None, phone:
             rec.get("email") or "", rec.get("phone") or "",
             # Empty schedule_date forces the "latest overall" branch.
             "",
-        )    # Surface the fields the UI needs (drop legacy/internal-only keys).
+        )
+    # iter177.2 — Expose the latest non-superseded bb_registrations._id so
+    # the frontend can target /admin-revoke, /walk-in, etc. without having
+    # to call a second endpoint. Without this, the Undo button sent
+    # `registration_id: undefined` → 422 → React tried to render the
+    # Pydantic detail array and crashed with error #31.
+    _latest_reg_id = ""
+    try:
+        _latest_reg = await _db.bb_registrations.find_one(
+            {"$or": [{"email": (rec.get("email") or "").lower()},
+                     {"phone": rec.get("phone") or ""}],
+             "superseded": {"$ne": True}},
+            {"_id": 1},
+            sort=[("registered_at", -1)],
+        )
+        if _latest_reg:
+            _latest_reg_id = str(_latest_reg["_id"])
+    except Exception:
+        _latest_reg_id = ""
+    # Surface the fields the UI needs (drop legacy/internal-only keys).
     return {
+        "id":              _latest_reg_id,
         "name":            rec.get("name") or "",
         "email":           rec.get("email") or "",
         "phone":           rec.get("phone") or "",

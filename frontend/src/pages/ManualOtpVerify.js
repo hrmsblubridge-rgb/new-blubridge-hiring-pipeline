@@ -84,6 +84,22 @@ export default function ManualOtpVerify() {
             .catch(() => setMyPerms({}));
     }, []);
 
+    // iter177.2 — Safely stringify API error details for toast.
+    // FastAPI's 422 payload is `detail: [{type, loc, msg, input, url}, …]`;
+    // passing that array/object directly to toast.error renders it as a
+    // React child → crash (`Minified React error #31`).
+    const _toastErr = (err, fallback) => {
+        const d = err?.response?.data?.detail;
+        if (!d) return toast.error(fallback);
+        if (typeof d === 'string') return toast.error(d);
+        if (Array.isArray(d)) {
+            const msgs = d.map(e => (e && typeof e === 'object' ? (e.msg || JSON.stringify(e)) : String(e))).join('; ');
+            return toast.error(msgs || fallback);
+        }
+        if (typeof d === 'object') return toast.error(d.msg || JSON.stringify(d));
+        return toast.error(String(d) || fallback);
+    };
+
     const submitAdminRevoke = async () => {
         try {
             await axios.post(`${API}/api/bb/manual-otp/admin-revoke`, {
@@ -93,7 +109,7 @@ export default function ManualOtpVerify() {
             toast.success('Attendance revoked');
             setAdminRevokeModal({ open: false, remarks: '' });
             if (applicant.email || applicant.phone) selectApplicant({ email: applicant.email, phone: applicant.phone });
-        } catch (err) { toast.error(err?.response?.data?.detail || 'Revoke failed'); }
+        } catch (err) { _toastErr(err, 'Revoke failed'); }
     };
 
     const submitUndoRequest = async () => {
@@ -101,14 +117,19 @@ export default function ManualOtpVerify() {
         // admin confirms → backend flips attendance and restores follow-up
         // eligibility in one call.
         try {
+            const regId = applicant.id || applicant._id;
+            if (!regId) {
+                toast.error('Applicant registration id not loaded — please reselect the candidate.');
+                return;
+            }
             await axios.post(`${API}/api/bb/manual-otp/admin-revoke`, {
-                registration_id: applicant.id || applicant._id,
+                registration_id: regId,
                 remarks: 'Undo Verification (admin confirm)',
             }, { withCredentials: true });
             toast.success('Attendance verification undone. Status set to Not Attended.');
             setUndoModal({ open: false });
             if (applicant.email || applicant.phone) selectApplicant({ email: applicant.email, phone: applicant.phone });
-        } catch (err) { toast.error(err?.response?.data?.detail || 'Undo failed'); }
+        } catch (err) { _toastErr(err, 'Undo failed'); }
     };
 
     const submitWalkIn = async () => {
@@ -132,7 +153,7 @@ export default function ManualOtpVerify() {
             toast.success(`Walk-in verified · slot ${r.data.assigned_interview_slot_ist}`);
             setWalkInModal({ open: false, presenceConfirmed: false, chennaiConfirmed: false, scheduleDate: '', scheduleTime: '' });
             if (applicant.email || applicant.phone) selectApplicant({ email: applicant.email, phone: applicant.phone });
-        } catch (err) { toast.error(err?.response?.data?.detail || 'Walk-in failed'); }
+        } catch (err) { _toastErr(err, 'Walk-in failed'); }
     };
 
     const selectApplicant = async (card) => {
