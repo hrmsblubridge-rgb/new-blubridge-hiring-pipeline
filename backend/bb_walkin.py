@@ -668,10 +668,20 @@ async def schedule_and_verify_walkin(data: WalkInBody, request: Request):
 
     # ─ Atomic write: single update_one with a concurrency guard matched on
     # schedule_version. If another request raced, our schedule_version check
-    # will fail and we raise 409. ─
+    # will fail and we raise 409.
+    # iter177.7 — Legacy rows have no `schedule_version` field at all.
+    # MongoDB's exact-integer filter does NOT match a missing field, so
+    # the guard was firing a false "Concurrent walk-in detected" 409 on
+    # the very first click for every pre-iter163 registration. When we
+    # derived `expected_prev_sv` from the `or 0` fallback (field absent),
+    # also accept the missing-field case — it IS logically "version 0".
     expected_prev_sv = reg.get("schedule_version") or 0
+    _sv_clause = {"schedule_version": expected_prev_sv}
+    if reg.get("schedule_version") is None:
+        _sv_clause = {"$or": [{"schedule_version": expected_prev_sv},
+                               {"schedule_version": {"$exists": False}}]}
     r = await _db.bb_registrations.update_one(
-        {"_id": reg_oid, "schedule_version": expected_prev_sv},
+        {"_id": reg_oid, **_sv_clause},
         {"$set": updates}
     )
     if r.matched_count == 0:
