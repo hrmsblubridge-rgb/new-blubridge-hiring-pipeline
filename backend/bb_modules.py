@@ -5085,10 +5085,18 @@ async def import_scores_confirm(data: dict, request: Request):
                 merged_scores.append({**ns, "updated_at": now_iso})
                 idx_by_canon[ns_canon] = len(merged_scores) - 1
 
-        # Status: only set if the import explicitly carries a non-default value;
-        # otherwise preserve any pre-existing status the recruiter set.
-        incoming_status = (r.get("status") or "").strip() or "On hold"
-        final_status = existing_doc.get("status") or incoming_status
+        # iter177.6 — Status propagation fix. Previously the import
+        # preserved the existing `bb_applicant_updates.status` whenever
+        # one was present, which meant a re-import flipping a row to
+        # "Rejected" never took effect (stale "On hold" won). The import
+        # is an authoritative admin action: when the row explicitly
+        # carries a status, it wins; only fall back to the existing /
+        # default when the row is blank.
+        raw_incoming = (r.get("status") or "").strip()
+        if raw_incoming:
+            final_status = raw_incoming
+        else:
+            final_status = existing_doc.get("status") or "On hold"
 
         update_filter = {"_id": existing_doc["_id"]} if existing_doc.get("_id") else {"email": email}
         await _db.bb_applicant_updates.update_one(
@@ -5104,10 +5112,33 @@ async def import_scores_confirm(data: dict, request: Request):
                 "isImported": True,
                 "import_batch_id": batch_id,
                 "imported_at": now_iso,
+                # iter177.6 — When the import flips the row to Rejected,
+                # the 7 PM rejection mailer must see a fresh "not yet
+                # notified" flag so it can dispatch. When the import sets
+                # anything else, clear the stale rejection-sent markers
+                # so a later admin flip to Rejected isn't short-circuited
+                # by a prior Rejected cycle.
                 "import_rejection_notified": False,
+                "rejection_sent": False if final_status == "Rejected" else existing_doc.get("rejection_sent", False),
+                "rejection_notified": False if final_status == "Rejected" else existing_doc.get("rejection_notified", False),
                 "updated_at": now_iso,
             }},
             upsert=True,
+        )
+
+        # iter177.6 — Mirror the status onto `pipeline_data.result_status`
+        # so every downstream module (Manual OTP Verify, Manual Alerts,
+        # Candidate Journey, Interview Reports, analytics tiles) sees the
+        # imported value on its next read. Matches the mirror pattern
+        # used by /applicant-score PUT. Scoped by email OR last-10-digit
+        # phone to survive country-code variance on the pipeline row.
+        _pd_clauses = [{"email": email}]
+        if phone_norm:
+            _pd_clauses.append({"phone": {"$regex": f"{re.escape(phone_norm)}$"}})
+        await _db.pipeline_data.update_many(
+            {"$or": _pd_clauses},
+            {"$set": {"result_status": final_status,
+                      "result_status_updated_at": now_iso}},
         )
         imported += 1
 

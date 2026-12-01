@@ -16,6 +16,22 @@ import { formatDateDDMMYYYY as fmtDate, formatTime12H as fmtTime } from '../util
 
 const API = process.env.REACT_APP_BACKEND_URL;
 
+// iter177.6 — Safely stringify API error details for toast. FastAPI's
+// 422 body is `detail: [{type, loc, msg, input, url}, …]`; passing that
+// array/object directly to toast.error renders it as a React child and
+// crashes with `Minified React error #31`.
+const toastErr = (err, fallback) => {
+    const d = err?.response?.data?.detail;
+    if (!d) return toast.error(fallback);
+    if (typeof d === 'string') return toast.error(d);
+    if (Array.isArray(d)) {
+        const msgs = d.map(e => (e && typeof e === 'object' ? (e.msg || JSON.stringify(e)) : String(e))).join('; ');
+        return toast.error(msgs || fallback);
+    }
+    if (typeof d === 'object') return toast.error(d.msg || JSON.stringify(d));
+    return toast.error(String(d) || fallback);
+};
+
 const TIME_SLOTS = ['10:00 AM','10:30 AM','11:00 AM','11:30 AM','12:00 PM','12:30 PM','01:00 PM','01:30 PM','02:00 PM','02:30 PM','03:00 PM','03:30 PM','04:00 PM','04:30 PM','05:00 PM'];
 
 function slotToHMS(label) {
@@ -93,7 +109,7 @@ export default function EditApplicantInfo() {
             const r = await axios.get(`${API}/api/bb/edit-applicant/${id}`, { withCredentials: true });
             setApplicant(r.data);
             setEditing(false);
-        } catch (e) { toast.error(e.response?.data?.detail || 'Failed to load'); }
+        } catch (e) { toastErr(e, 'Failed to load'); }
         finally { setLoading(false); }
     };
 
@@ -123,9 +139,18 @@ export default function EditApplicantInfo() {
         setSaving(true);
         try {
             const payload = { ...form };
-            // Normalise numeric fields
-            if (payload.age !== '' && payload.age !== null) payload.age = Number(payload.age);
-            if (payload.year_of_graduation !== '' && payload.year_of_graduation !== null) payload.year_of_graduation = Number(payload.year_of_graduation);
+            // iter177.6 — Strip empty-string values for OPTIONAL fields so
+            // Pydantic's `Optional[int]` (age, year_of_graduation) doesn't
+            // 422 on `""`. Also convert the numeric fields to Number when
+            // they actually carry a value.
+            ['age', 'year_of_graduation'].forEach(k => {
+                if (payload[k] === '' || payload[k] === null || payload[k] === undefined) {
+                    delete payload[k];
+                } else {
+                    payload[k] = Number(payload[k]);
+                    if (Number.isNaN(payload[k])) delete payload[k];
+                }
+            });
             // Convert slot label to HMS if it still looks like 'HH:MM AM/PM'
             if (payload.schedule_time && /^\d{1,2}:\d{2}\s*(AM|PM)$/i.test(payload.schedule_time)) {
                 payload.schedule_time = slotToHMS(payload.schedule_time);
@@ -137,7 +162,7 @@ export default function EditApplicantInfo() {
             setApplicant(rr.data);
             setEditing(false);
             setForm({});
-        } catch (e) { toast.error(e.response?.data?.detail || 'Save failed'); }
+        } catch (e) { toastErr(e, 'Save failed'); }
         finally { setSaving(false); }
     };
 
