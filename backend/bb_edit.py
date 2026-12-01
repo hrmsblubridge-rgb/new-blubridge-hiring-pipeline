@@ -181,6 +181,39 @@ async def edit_lookup(reg_id: str, request: Request):
         except Exception:
             form_type_name = ""
 
+    # iter177.8 — Derived status per spec. The raw `bb_registrations.status`
+    # column is stale — it's set to "Interview Not Scheduled" / "Rejected"
+    # at registration time and only sporadically updated. Compute the
+    # authoritative label the recruiter expects to see in the Edit UI:
+    #   • scheduled + attended  → assessment status
+    #     (bb_applicant_updates.status or pipeline_data.result_status;
+    #      falls back to "Attended" when neither carry an explicit value)
+    #   • scheduled + not yet attended  → "Interview Scheduled"
+    #   • not scheduled + is_shortlisted  → "Interview Not Scheduled"
+    #   • not scheduled + is_shortlisted=False  → "Rejected"
+    #     (form-condition rejection — preserves the reason trail)
+    _has_sch = bool((reg.get("schedule_date") or "").strip() and
+                    (reg.get("schedule_time") or "").strip())
+    _attended = reg.get("otp_verified") in (True, "1", 1)
+    _shortlisted = reg.get("is_shortlisted") is not False  # default True
+    derived_status: str
+    if _has_sch and _attended:
+        assess = (await _db.bb_applicant_updates.find_one(
+            {"email": (reg.get("email") or "").lower()}, {"status": 1},
+        ) or {}).get("status")
+        if not assess:
+            pd = (await _db.pipeline_data.find_one(
+                {"email": (reg.get("email") or "").lower()}, {"result_status": 1},
+            ) or {})
+            assess = pd.get("result_status")
+        derived_status = (assess or "Attended").strip()
+    elif _has_sch:
+        derived_status = "Interview Scheduled"
+    elif _shortlisted:
+        derived_status = "Interview Not Scheduled"
+    else:
+        derived_status = "Rejected"
+
     return {
         "id": str(reg["_id"]),
         "name": reg.get("full_name") or reg.get("name") or "",
@@ -194,11 +227,8 @@ async def edit_lookup(reg_id: str, request: Request):
         "degree": reg.get("degree") or "",
         "course": reg.get("course") or "",
         "job_role": reg.get("job_role") or "",
-        # iter177.3/.4 — Form Type = the hiring-form CATEGORY label. Edits
-        # here write `form_type_name` + `hr_team` on the registration +
-        # pipeline_data so downstream modules pick up the new label.
         "form_type_name": form_type_name,
-        "status": reg.get("status") or "",
+        "status": derived_status,
         "schedule_date": (reg.get("schedule_date") or "") or "",
         "schedule_time": (reg.get("schedule_time") or "") or "",
         "otp_verified": bool(reg.get("otp_verified")),

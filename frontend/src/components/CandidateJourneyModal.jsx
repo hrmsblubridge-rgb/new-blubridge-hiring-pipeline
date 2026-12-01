@@ -164,6 +164,19 @@ export default function CandidateJourneyModal({ candidate, onClose }) {
                                     <span className="text-sm text-zinc-400">Status</span>
                                     <StatusPill status={data.final_outcome.status} />
                                 </div>
+                                {/* iter177.8 — When Final Outcome is Rejected via form-condition
+                                    failures, list the formatted reasons directly below Status so
+                                    the recruiter sees exactly why the candidate was auto-rejected. */}
+                                {data.final_outcome.status === 'Rejected' && (data.final_outcome.rejection_reasons || []).length > 0 && (
+                                    <div data-testid="journey-rejection-reasons" className="pt-2 border-t border-zinc-800/60">
+                                        <div className="text-xs font-semibold uppercase tracking-wider text-rose-400 mb-1.5">Rejection Reasons</div>
+                                        <ul className="space-y-1">
+                                            {data.final_outcome.rejection_reasons.map((r, i) => (
+                                                <li key={i} className="text-sm text-zinc-300 leading-snug pl-3 border-l-2 border-rose-800/60">{r}</li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
                                 <div className="flex items-center justify-between">
                                     <span className="text-sm text-zinc-400">Date of Induction</span>
                                     {!editingDate ? (

@@ -4172,6 +4172,45 @@ def _final_outcome(result_status: str, round_wise: dict) -> str:
     return "In Progress"
 
 
+def _format_rejection_reasons(reg_doc: dict, form_doc: dict) -> list:
+    """iter177.8 — Human-readable rejection reasons for form-condition
+    failures. Converts the raw markers stored on bb_registrations (set by
+    `evaluate_and_register_applicant`) into the spec format:
+        "Reason : Age off limits; Expected age range : …; Candidate age:…"
+    Falls back to the raw marker when the mapping can't be enriched.
+    """
+    raw = reg_doc.get("rejected_reasons") or []
+    if not raw:
+        return []
+    cond = (form_doc or {}).get("conditions") or {}
+    out = []
+    for r in raw:
+        rlow = (r or "").lower()
+        if rlow.startswith("age below") or rlow.startswith("age above"):
+            lo = cond.get("age_min"); hi = cond.get("age_max")
+            rng = f"{lo}-{hi}" if lo is not None and hi is not None else (f"{lo}+" if lo is not None else (f"≤{hi}" if hi is not None else "—"))
+            out.append(f"Reason : Age off limits; Expected age range : {rng}; Candidate age : {reg_doc.get('age') if reg_doc.get('age') is not None else '—'}")
+        elif rlow.startswith("graduation year"):
+            lo = cond.get("grad_year_min"); hi = cond.get("grad_year_max")
+            rng = f"{lo}-{hi}" if lo is not None and hi is not None else (f"{lo}+" if lo is not None else (f"≤{hi}" if hi is not None else "—"))
+            out.append(f"Reason : Graduation year off limits; Expected range : {rng}; Candidate year : {reg_doc.get('year_of_graduation') if reg_doc.get('year_of_graduation') is not None else '—'}")
+        elif rlow.startswith("location change"):
+            required = cond.get("location_change", "NA")
+            candidate_choice = reg_doc.get("location_change") or "—"
+            out.append(f"Reason : Not willing to relocate; Expected : {required}; Candidate response : {candidate_choice}")
+        elif rlow.startswith("attend in person"):
+            required = cond.get("attend_in_person", "NA")
+            candidate_choice = reg_doc.get("attend_in_person") or "—"
+            out.append(f"Reason : Not available for in-person interview; Expected : {required}; Candidate response : {candidate_choice}")
+        elif rlow.startswith("college not nirf"):
+            out.append(f"Reason : College not NIRF ranked; Expected : NIRF ranked; Candidate college : {reg_doc.get('college') or '—'}")
+        elif rlow.startswith("college is nirf"):
+            out.append(f"Reason : College is NIRF ranked (Non-NIRF required); Candidate college : {reg_doc.get('college') or '—'}")
+        else:
+            out.append(f"Reason : {r}")
+    return out
+
+
 @bb_router.get("/candidate-journey")
 async def candidate_journey(
     request: Request,
@@ -4283,6 +4322,32 @@ async def candidate_journey(
         })
 
     final_status = _final_outcome(result_status, rws["round_wise_scores"])
+    # iter177.8 — Form-condition rejection must surface as "Rejected" in
+    # Final Outcome, not "In Progress", and the reasons should be visible.
+    # Peek at the registration row NOW (reg_doc is still fetched below for
+    # availability_block; we only need the shortlist flag here).
+    _reg_peek = await _db.bb_registrations.find_one(
+        {"$or": [{"email": resolved_email}, {"phone": resolved_phone}],
+         "superseded": {"$ne": True}},
+        {"is_shortlisted": 1, "rejected_reasons": 1, "age": 1,
+         "year_of_graduation": 1, "college": 1, "location_change": 1,
+         "attend_in_person": 1, "form_id": 1},
+        sort=[("registered_at", -1)],
+    )
+    rejection_reasons_formatted: list = []
+    if _reg_peek and _reg_peek.get("is_shortlisted") is False and final_status != "Selected":
+        final_status = "Rejected"
+        _form_doc = None
+        try:
+            _fid = _reg_peek.get("form_id")
+            if _fid:
+                _form_doc = await _db.bb_hiring_forms.find_one(
+                    {"_id": ObjectId(_fid) if isinstance(_fid, str) else _fid},
+                    {"conditions": 1},
+                )
+        except Exception:
+            _form_doc = None
+        rejection_reasons_formatted = _format_rejection_reasons(_reg_peek, _form_doc or {})
     raw_doi = pd_doc.get("date_of_induction") or ""
     if final_status == "Selected":
         date_of_induction = raw_doi or "Pending"
@@ -4370,6 +4435,9 @@ async def candidate_journey(
             "status": final_status,
             "result_status_raw": result_status,
             "date_of_induction": date_of_induction,
+            # iter177.8 — When final_outcome is Rejected via form conditions,
+            # expose the formatted reasons for the drawer to list below.
+            "rejection_reasons": rejection_reasons_formatted,
         },
         "availability_block": avail_block,
         "ai_calls_block": ai_calls_block,
