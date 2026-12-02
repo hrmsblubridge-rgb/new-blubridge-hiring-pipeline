@@ -216,12 +216,21 @@ async def _published_rounds(db, cid: str) -> List[Dict[str, Any]]:
     return await db.at_rounds.find({"campaign_id": cid, "status": "published"}).sort("order", 1).to_list(1000)
 
 
+def _form_ok(camp: Dict[str, Any], form_doc) -> bool:
+    """Form is satisfied if the campaign defines no form fields, or the
+    candidate already submitted it."""
+    if not (camp.get("form_fields") or []):
+        return True
+    return bool(form_doc)
+
+
 @candidate_router.get("/candidate/rounds")
 async def candidate_rounds(request: Request):
     db, cand, camp = await _load_ctx(request)
     cid = C.sid(camp["_id"])
     candid = C.sid(cand["_id"])
     form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": candid})
+    form_ok = _form_ok(camp, form)
     rounds = await _published_rounds(db, cid)
     out = []
     prev_ok = True  # first round gated only by form
@@ -232,25 +241,19 @@ async def candidate_rounds(request: Request):
         if attempts:
             latest = await C.maybe_expire(attempts[0])
         retake = await db.at_retakes.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
-        # eligibility
-        eligible = bool(form) and prev_ok
-        state = "locked"
         shortlisted = None
         active_attempt_id = None
-        if not form:
-            state = "needs_form"
-        elif not prev_ok:
-            state = "locked"
-        elif latest and latest.get("status") == "in_progress":
+        if latest and latest.get("status") == "in_progress":
             state = "in_progress"
             active_attempt_id = C.sid(latest["_id"])
         elif latest and latest.get("status") in C.TERMINAL:
             shortlisted = latest.get("shortlisted")
-            if retake:
-                state = "retake_available"
-            else:
-                state = "completed"
-        elif eligible:
+            state = "retake_available" if retake else "completed"
+        elif idx > 0 and not prev_ok:
+            state = "locked"
+        elif not form_ok:
+            state = "needs_form"
+        else:
             state = "available"
         out.append({
             "id": rid, "name": r.get("name"), "description": r.get("description", ""),
@@ -304,7 +307,7 @@ async def start_round(rid: str, request: Request):
     if not rnd:
         raise HTTPException(404, "Round not available")
     form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": candid})
-    if not form:
+    if not _form_ok(camp, form):
         raise HTTPException(400, "Please complete the registration form first")
 
     # resume active attempt (idempotent)
@@ -327,19 +330,28 @@ async def start_round(rid: str, request: Request):
         if not prev_latest or prev_latest.get("status") not in C.TERMINAL or not prev_latest.get("shortlisted"):
             raise HTTPException(403, "You are not eligible for this round yet")
 
-    # attempt-count enforcement
+    # attempt-count enforcement (allocate BEFORE consuming the retake so a
+    # question shortage doesn't burn the authorization)
     existing = await db.at_attempts.find({"campaign_id": cid, "round_id": rid, "candidate_id": candid}).to_list(100)
+    retake = None
     if existing:
-        retake = await db.at_retakes.find_one_and_update(
-            {"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False},
-            {"$set": {"consumed": True, "consumed_at": C.now_utc()}})
+        retake = await db.at_retakes.find_one(
+            {"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
         if not retake:
             raise HTTPException(403, "You have already attempted this round. A new attempt needs admin approval.")
         attempt_number = retake.get("new_attempt_number") or (max(a.get("attempt_number", 1) for a in existing) + 1)
     else:
         attempt_number = 1
 
-    questions = await C.allocate_questions(rnd, cid, candid)  # may raise 409 shortage
+    questions = await C.allocate_questions(rnd, cid, candid)  # may raise 409 shortage (before consuming)
+
+    if retake:
+        consumed = await db.at_retakes.find_one_and_update(
+            {"_id": retake["_id"], "consumed": False},
+            {"$set": {"consumed": True, "consumed_at": C.now_utc()}})
+        if not consumed:
+            raise HTTPException(409, "This retake authorization was already used.")
+
     started = C.now_utc()
     duration = int(rnd.get("duration_minutes", 30)) * 60
     doc = {

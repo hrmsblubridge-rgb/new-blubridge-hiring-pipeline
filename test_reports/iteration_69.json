@@ -1,0 +1,51 @@
+{
+  "summary": "Frontend E2E of the Online Assessment module (admin and candidate) via Playwright against the public URL. Working: admin login, the Online Assessments module (sidebar and Home tile) and hub stats/list, the demo campaign's 7 tabs, creating a new campaign (3 questions, 1 round, candidate with temp password, publish round, publish campaign; all still there after reload), Results round/status filters, Review modal, both CSV downloads, demo candidate full flow (login, required-form validation, registration form, instructions with the 5s screen-activity warning, timer, MCQ select, Prev/Next, submit confirm, result 4/4 shortlisted, Continue to Next Round, Completed with no restart button), wrong-password error, and the non-regression pages (Dashboard, Candidate Journey, Manual OTP Verify, Edit Applicant). Found 1 CRITICAL bug (campaigns with no form fields can never be started) and 1 HIGH scoring bug (answer saved during submit is stored but not counted), plus race and design issues.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/assess/candidate/rounds/{rid}/start and GET /candidate/rounds (candidate.py ~L240 and the start handler)", "issue": "Campaigns with an empty Form Builder (the default for every new campaign) block all candidates. The backend requires an at_form_responses doc, so rounds stay 'needs_form' and start returns 400 'Please complete the registration form first'. The frontend skips the form screen when form_fields is empty, so it goes Start, then Instructions, then Begin Test, which fails with a toast and returns to the dashboard. No way forward. Reproduced on new campaign 6b10005cf3bf4544bd5bb2e3. Fix: treat the form as satisfied when the campaign has no form_fields (or no required fields), in both rounds-state and start.", "priority": "CRITICAL"}
+    ],
+    "minor": [
+      {"endpoint": "common.finalize_attempt / POST /candidate/attempts/{aid}/submit vs /answer", "issue": "Race condition. finalize_attempt scores from the attempt doc it already loaded, then sets status. An /answer request that lands in between is stored (its update filter status=in_progress still matches) but not counted. Reproduced: Typed Round attempt 6b0fff92f3bf4544bd5bb2e2 has both answers stored and awarded=1 each in GET /admin/attempts, yet score=1/2. Fix: atomically flip status with find_one_and_update before scoring, then score that returned doc. Frontend should also await pending saves before calling submit. Severity HIGH (wrong scores)."},
+      {"endpoint": "GET /candidate/rounds", "issue": "Before the form is submitted, every round (including Round 2) shows 'needs_form' with a Start Round button instead of 'locked'. Clicking Round 2 skips the form (the client only shows it for the minimum order), goes to Instructions, and Begin fails with a toast."},
+      {"endpoint": "POST /candidate/rounds/{rid}/start", "issue": "The retake authorization is consumed (find_one_and_update consumed=True) before allocate_questions. If allocation raises 409 (shortage of unseen questions), the retake is lost and the admin must authorize it again."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "CandidateTest bootstrap useEffect", "issue": "Async bootstrap is not cancelled or guarded. Under React StrictMode (index.js) it runs twice, and the later run calls setPhase('dashboard') after the user has moved on. Reproduced: clicking Start Round quickly after login showed the form, then it jumped back to the dashboard on its own. A cancellation flag or a ref guard is needed.", "selector": "[data-testid='form-screen']", "priority": "HIGH"},
+      {"component": "TestScreen text answers", "issue": "Text answers are only saved on blur and Submit does not wait for an in-flight save, which feeds the backend race above. Fix: await pending saves (or send all answers with submit), and debounce-save text while typing.", "selector": "[data-testid='text-answer']", "priority": "HIGH"},
+      {"component": "ResultsTab filters", "issue": "No stale-response guard. Changing round and status filters quickly can show results that don't match the selected filter (seen once: Auto (Time) showed 2 submitted rows; it worked when tried alone).", "selector": "[data-testid='results-status-filter']", "priority": "LOW"},
+      {"component": "ResultsTab export", "issue": "The CSV export ignores the active round/status filters (it always exports everything).", "selector": "[data-testid='export-results']", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "New campaign without form fields: candidate starts round", "issue": "Begin Test always fails with 'Please complete the registration form first'.", "affected_selectors": ["begin-test", "start-round-<id>"]}
+    ],
+    "design_issues": [
+      {"screen": "Admin Assessments hub and CampaignDetail", "issues": ["The module is written with dark-theme classes (zinc-900 etc.) but appears in the light app theme, so it looks mismatched: inputs and selects (.inp bg #18181b) are black blocks on a light page (filter input, Results filters).", "Header 'Close' button: rose text on a rose background, low contrast. 'Pause' amber-on-amber is also weak.", "'Review' links and 'Reissue' links are very faint (indigo-400 on a light background).", "The temporary password in the Candidate Credential modal is light-indigo on white, hard to read. This is a critical one-time value."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "CRITICAL: Allow round start when the campaign has no form_fields (or no required fields). Fix both GET /candidate/rounds state and the start check.",
+    "HIGH: Fix the submit/answer scoring race. Atomically set status before scoring in finalize_attempt, and in TestScreen await pending saves (flush the current text answer) before submit.",
+    "HIGH: Guard the CandidateTest bootstrap effect against double or late runs (cancellation flag).",
+    "Mark rounds after the first as 'locked' (not 'needs_form') until the form is done and the previous round is passed.",
+    "Consume the retake only after question allocation succeeds.",
+    "Restyle the assessment admin inputs, selects and buttons for the light theme; improve contrast of Close/Pause/Review/Reissue/temp password.",
+    "Optional: pass the filters to CSV exports; add a stale-response guard to the Results filters."
+  ],
+  "critical_code_review_comments": [
+    "CandidateTest.js: the onFinished prop is an inline arrow, so finalize/loadResultAndFinish change on every parent render and the countdown interval resets. Harmless now, but fragile.",
+    "CandidateTest.js setMcq/setText use the closed-over 'answers' instead of a functional update; fast clicks can lose state.",
+    "CampaignDetail.js is 653 lines, close to the 700-line split guideline.",
+    "There is no campaign delete endpoint, so test campaigns can only be closed."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "not tested (frontend-only request)", "frontend": "~85% (all requested flows render and work; 1 critical blocker found for no-form campaigns, plus a scoring race)"},
+  "test_credentials": "Admin User / Admin User; demo.candidate@test.dev / wMD4EKi7 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "Created campaign 'TEST_UI Campaign 1796210780' (id 6b10005cf3bf4544bd5bb2e3) with 3 TEST_ questions, round 'TEST_Round 1' (6b100065f3bf4544bd5bb2eb) and candidate test_ui_1796210794@example.com (pwd h4T7DTY4). Set it to 'closed' afterwards because there is no delete endpoint. The demo candidate submitted the registration form (full_name 'TEST_Demo Candidate') and completed both demo rounds (attempts 6b0fff64... 4/4 and 6b0fff92... 1/2). No hiring-pipeline collections were touched.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "The demo candidate has now completed both rounds of demo campaign 6b0ffc9bf3bf4544bd5bb2b1. To re-run the candidate flow, authorize a retake in the Attempt Management tab or add a new candidate in the Candidates tab (the temp password is shown once). Correct answers: Aptitude=option a, Logic=option b, Typed: 'bridge' and 'BLUE'. When a test needs a stable dashboard, wait ~5s after the candidate dashboard first renders (StrictMode double bootstrap). CSV export opens a new tab that triggers a download (results_<cid>.csv, answers_<cid>.csv). The Playwright screenshot path must not contain slashes from f-string expressions.",
+  "rca of the issue": "1) No-form blocker: candidate.py candidate_rounds sets state='needs_form' when there is no at_form_responses doc, and start_round rejects for the same reason, even when campaign.form_fields == []. The frontend (CandidateTest onStart) skips the FormScreen when form_fields is empty, so the candidate can never create a form response. 2) Score race: TestScreen saves text only on blur. Clicking Submit Test fires the blur save and then confirm sends submit at the same time. finalize_attempt (common.py L341) computes finalize_scoring(attempt) from the stale pre-loaded doc, then writes status, while save_answer's update_one({status:'in_progress'}) can still succeed in between. Result: stored answer, wrong score. 3) Bootstrap race: the async IIFE in useEffect([campaignId]) has no cancellation and React.StrictMode double-invokes it, so a late setPhase('dashboard') overrides a user-initiated phase change."
+}

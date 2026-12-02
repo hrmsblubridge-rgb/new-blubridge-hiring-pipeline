@@ -339,7 +339,8 @@ TERMINAL = {"submitted", "auto_submitted_time", "auto_submitted_inactive", "aban
 
 
 async def finalize_attempt(attempt: Dict[str, Any], reason: str) -> Dict[str, Any]:
-    """Idempotent finalization. Returns the updated attempt doc."""
+    """Idempotent, race-safe finalization. Flips status atomically FIRST so
+    no late /answer write can slip in, THEN scores the returned document."""
     if attempt.get("status") in TERMINAL:
         return attempt
     start = parse_dt(attempt.get("started_at"))
@@ -347,42 +348,31 @@ async def finalize_attempt(attempt: Dict[str, Any], reason: str) -> Dict[str, An
     time_taken = int((ended - start).total_seconds()) if start else 0
     allowed = int(attempt.get("duration_seconds_allowed") or 0)
     remaining = max(0, allowed - time_taken)
-    sc = finalize_scoring(attempt)
-    threshold = attempt.get("shortlist_threshold")
-    shortlisted = None
-    if threshold is not None:
-        shortlisted = sc["score"] >= int(threshold)
-    status_map = {
-        "submitted": "submitted",
-        "time": "auto_submitted_time",
-        "inactive": "auto_submitted_inactive",
-        "abandoned": "abandoned",
-    }
-    status = status_map.get(reason, "submitted")
-    reason_code = {
-        "submitted": "SUBMITTED",
-        "time": "TIME_EXPIRED",
-        "inactive": "AUTO_SUBMITTED_SCREEN_INACTIVE",
-        "abandoned": "ABANDONED",
-    }.get(reason, "SUBMITTED")
-    upd = {
-        "status": status,
-        "submission_reason": reason_code,
-        "submitted_at": ended,
-        "time_taken_seconds": time_taken,
-        "remaining_seconds": remaining,
-        "score": sc["score"],
-        "max_score": sc["max_score"],
-        "percentage": sc["percentage"],
-        "shortlisted": shortlisted,
-        "updated_at": ended,
-    }
-    res = await _db.at_attempts.find_one_and_update(
+    status = {"submitted": "submitted", "time": "auto_submitted_time",
+              "inactive": "auto_submitted_inactive", "abandoned": "abandoned"}.get(reason, "submitted")
+    reason_code = {"submitted": "SUBMITTED", "time": "TIME_EXPIRED",
+                   "inactive": "AUTO_SUBMITTED_SCREEN_INACTIVE", "abandoned": "ABANDONED"}.get(reason, "SUBMITTED")
+    # Step 1 — atomic status flip (closes the answer window).
+    locked = await _db.at_attempts.find_one_and_update(
         {"_id": attempt["_id"], "status": {"$nin": list(TERMINAL)}},
-        {"$set": upd},
+        {"$set": {"status": status, "submission_reason": reason_code, "submitted_at": ended,
+                  "time_taken_seconds": time_taken, "remaining_seconds": remaining, "updated_at": ended}},
         return_document=True,
     )
-    return res or {**attempt, **upd}
+    if not locked:
+        return await _db.at_attempts.find_one({"_id": attempt["_id"]}) or attempt
+    # Step 2 — score the authoritative post-flip document.
+    sc = finalize_scoring(locked)
+    threshold = locked.get("shortlist_threshold")
+    shortlisted = sc["score"] >= int(threshold) if threshold is not None else None
+    await _db.at_attempts.update_one(
+        {"_id": locked["_id"]},
+        {"$set": {"score": sc["score"], "max_score": sc["max_score"],
+                  "percentage": sc["percentage"], "shortlisted": shortlisted}},
+    )
+    locked.update({"score": sc["score"], "max_score": sc["max_score"],
+                   "percentage": sc["percentage"], "shortlisted": shortlisted})
+    return locked
 
 
 async def maybe_expire(attempt: Dict[str, Any]) -> Dict[str, Any]:

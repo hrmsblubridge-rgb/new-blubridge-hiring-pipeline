@@ -23,8 +23,11 @@ export default function CandidateTest() {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
     }), [token]);
 
-    // bootstrap
+    // bootstrap (guarded against StrictMode double-invoke)
+    const didBoot = useRef(false);
     useEffect(() => {
+        if (didBoot.current) return;
+        didBoot.current = true;
         (async () => {
             try {
                 const c = await axios.get(`${API}/api/assess/public/campaign/${campaignId}`);
@@ -276,6 +279,8 @@ function TestScreen({ attempt, cax, onFinished }) {
     const aid = attempt.id;
     const roundId = attempt.round_id;
     const finishedRef = useRef(false);
+    const pendingSave = useRef(Promise.resolve());
+    const textTimer = useRef(null);
 
     const finalize = useCallback(async (res) => {
         if (finishedRef.current) return; finishedRef.current = true;
@@ -327,15 +332,25 @@ function TestScreen({ attempt, cax, onFinished }) {
 
     const save = async (q_id, payload) => {
         setSaving(true);
-        try { await cax('post', `/candidate/attempts/${aid}/answer`, { q_id, ...payload }); }
-        catch (e) { if (e.response?.status === 409) loadResultAndFinish(); }
-        finally { setSaving(false); }
+        const p = cax('post', `/candidate/attempts/${aid}/answer`, { q_id, ...payload })
+            .catch((e) => { if (e.response?.status === 409) loadResultAndFinish(); })
+            .finally(() => setSaving(false));
+        pendingSave.current = p;
+        return p;
     };
     const setMcq = (q, opt) => { const a = { selected_option_id: opt }; setAnswers({ ...answers, [q.q_id]: a }); save(q.q_id, a); };
-    const setText = (q, text) => { setAnswers({ ...answers, [q.q_id]: { text } }); };
-    const blurText = (q) => { const a = answers[q.q_id]; if (a) save(q.q_id, { text: a.text }); };
+    const setText = (q, text) => {
+        setAnswers({ ...answers, [q.q_id]: { text } });
+        if (textTimer.current) clearTimeout(textTimer.current);
+        textTimer.current = setTimeout(() => save(q.q_id, { text }), 500);
+    };
+    const blurText = (q) => { if (textTimer.current) clearTimeout(textTimer.current); const a = answers[q.q_id]; if (a) save(q.q_id, { text: a.text }); };
 
     const submit = async () => {
+        if (textTimer.current) clearTimeout(textTimer.current);
+        // flush the current question's text answer, then await any in-flight save
+        if (q.type !== 'mcq' && answers[q.q_id]) { await save(q.q_id, { text: answers[q.q_id].text }); }
+        try { await pendingSave.current; } catch {}
         try { await cax('post', `/candidate/attempts/${aid}/submit`); finalize({ status: 'submitted' }); }
         catch (e) { toast.error('Submit failed'); }
     };
