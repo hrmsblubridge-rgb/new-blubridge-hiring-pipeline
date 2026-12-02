@@ -1,0 +1,23 @@
+{
+  "summary": "Frontend re-test (Playwright, public URL) of the iteration_69 fixes. All 5 items PASS. (1) No-form campaign (new TEST campaign: 1 round, 2 MCQ + 1 text question): the dashboard shows Round 1 as AVAILABLE with a Start Round button. Start goes straight to Instructions with no form, Begin Test works, and the result is 3/3 shortlisted. No 400 toast. (2) Scoring race: on the last question I typed the text answer and clicked Submit then Confirm right away (no blur or wait). The no-form campaign scored 3/3. In the demo campaign's Typed Round, a TEST candidate typed 'bridge' and then 'BLUE' on the last question and submitted immediately: the result was 2/2. Admin Results > Review shows the same: each question 1/1 with the candidate's answer saved, score 2/2 (100%). (3) StrictMode jump: clicking Start Round right after login (demo campaign and the form campaign) shows the form-screen, and it is still showing 4s later with no bounce to the dashboard. (4) Before the form is submitted on multi-round campaigns that have form fields (a new TEST 2-round campaign and the demo campaign), Round 2 shows LOCKED and 'Complete previous round', with no start button. Round 1 shows NOT STARTED. Required-field validation keeps the user on the form. After the form and Round 1 (2/2), Round 2 becomes Available. (5) Regression: the demo candidate's login works and the dashboard shows both rounds COMPLETED with scores and no restart buttons. A full Round 1 run was done with fresh TEST candidates on the demo campaign (form, instructions, test, result 2/4 shortlisted, Continue to Next Round).",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/setup_iter70_ui.py"],
+  "action_items": [
+    "Optional: the demo candidate's old Typed Round attempt (6b0fff92f3bf4544bd5bb2e2) still shows 1/2. That score was stored while the race bug existed and has not been rescored. Rescore it if correct demo data matters."
+  ],
+  "critical_code_review_comments": [
+    "CandidateTest bootstrap uses a didBoot ref guard, which survives the StrictMode remount, so it is fine. Note that the bootstrap effect depends only on campaignId, so a token change in the same mount (e.g. logout) relies on the full window.location.reload after login.",
+    "TestScreen.submit flushes only the current question's text and the latest pendingSave. Earlier in-flight saves are overwritten in pendingSave.current. This is acceptable because each save is awaited by the time the user navigates, but tracking a Set of pending promises would be more robust."
+  ],
+  "updated_files": ["/app/backend/tests/setup_iter70_ui.py (new, test-data setup helper only)"],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "100% (5/5 fix verifications)"},
+  "seed_data_creation": "Created 2 TEST_ campaigns (TEST_NoForm_1796211353, TEST_Form_1796211353) and 2 TEST_Demo Cand candidates in the demo campaign. All were deleted by id afterwards (campaigns, rounds, questions, candidates, attempts, form responses). at_audit log entries remain. Demo seed data was not modified.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "The demo candidate demo.candidate@test.dev has completed both demo rounds, so to re-run a flow, add a TEST candidate to campaign 6b0ffc9bf3bf4544bd5bb2b1 via POST /api/assess/admin/campaigns/{cid}/candidates (admin uses cookie auth via POST /api/login). Demo text answers: 'BLUE' and 'bridge'. setup_iter70_ui.py creates a no-form campaign and a 2-round form campaign quickly."
+}
