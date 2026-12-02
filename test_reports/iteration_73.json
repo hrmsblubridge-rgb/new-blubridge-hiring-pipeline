@@ -1,0 +1,30 @@
+{
+  "summary": "Re-test of the two iteration_72 failures plus a smoke check. Frontend Playwright on the public URL, dev DB hiring_ai_testing. FIX 4 PASS: every input, textarea and select checked now computes to color rgb(26,35,50) on bg rgb(255,253,247), and typed text is clearly visible in screenshots. Covered: New Campaign modal (name, job role, description, login select, selected/available rounds), Round editor Settings (name, slug, description, duration, maxq, threshold, category quota, inactivity), Question Bank new-question modal (type, category, text, options a-d), Form Builder (key, field-label-0, type select), Instructions textarea, Result Pages (3 textareas and 2 label inputs), Add Candidate (name, email, phone), cand-campaign-picker and results-campaign-picker. FIX 2 PASS: I sampled [data-testid=available-rounds] every 100ms after clicking New Campaign. It shows 'Loading rounds…' for about 1.4s, then the rounds, and never 'No published rounds yet'. SMOKE PASS: all 4 tabs render. On a new 2-round campaign the candidate login, required Full Name form, round 1 (2/2, Continue to Next Round) and round 2 (1/1, final thank-you, Finish, no continue button) all work. I fixed one small layout bug in Settings: the category quota name input had collapsed to 26px, hiding its value.",
+  "backend_issues": {"critical": [], "minor": [
+    {"endpoint": "GET /api/assess/admin/campaigns, /rounds-available, /rounds", "issue": "Slow: 1.3s, 1.4s and 2.6s via the public URL. The Candidate List picker stays on 'Loading…' for about 4.75s on tab open. Not blocking, but worth profiling (possible N+1 counts per campaign/round)."}
+  ]},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "RoundsManager Settings > Categories & Allocation", "issue": "FIXED BY TESTER: the count input used inpCls + ' w-24', but w-full overrode w-24, so the category name input shrank to 26px and its value was hidden. Changed to inpCls.replace('w-full','w-24 shrink-0'). Verified: category input is now 544px wide and count is 96px.", "selector": "[data-testid=round-editor] input[list=cat-list]", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Assessment admin (all indigo buttons)", "issues": ["Still open from iteration_72: the Save Campaign, Add Candidate (save-candidate), Save Question and editor Save buttons have dark navy text rgb(26,35,50) on indigo rgb(67,56,202), which is low contrast. Cause: the '.app-shell .text-white' override. Add a scoped rule such as '.app-shell .assess-dark .bg-indigo-700, .app-shell .assess-dark .bg-indigo-600 {color:#fff !important}', or use a non-text-white class."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/at_stage1_fix_setup.py"],
+  "action_items": [
+    "Optional: restore white text on the indigo primary buttons in the assessment admin (low contrast).",
+    "Optional: profile the /api/assess/admin/campaigns and /rounds latency (1.3–2.6s)."
+  ],
+  "critical_code_review_comments": [
+    "AssessmentsHub.js line 26: the '.app-shell .assess-dark input/textarea/select' light rule (0,2,1) now beats '.app-shell .text-white' (0,2,0). Verified effective. Inputs keep the text-white/bg-[#18181b] classes, which are dead code; the classes could be cleaned up to match the light theme.",
+    "CampaignModal: loadingAvail is correct, and the empty state is gated on !loadingAvail."
+  ],
+  "updated_files": ["/app/frontend/src/pages/assessments/RoundsManager.js (line 144: quota count input width class)"],
+  "success_rate": {"backend": "not tested (frontend only)", "frontend": "100% (FIX 4, FIX 2, smoke: 4 tabs and 2-round candidate run all pass)"},
+  "seed_data_creation": "Ran at_stage1_fix_setup.py: TEST_R1_/TEST_R2_1796219052 rounds (3 questions), TEST_CampA_/TEST_CampB_1796219052 campaigns, and 1 TEST candidate. Rounds were deleted via the API by id. There is no campaign DELETE endpoint (405), so the 2 campaigns and their candidate, attempts, form response and audit rows were deleted by campaign id in the at_* collections. The demo campaign was not touched. No round edits were saved.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Fixture: python3 /app/backend/tests/at_stage1_fix_setup.py writes /tmp/at72.json. There is no DELETE /api/assess/admin/campaigns/{id} (405), so clean up by id in Mongo at_* collections. Contrast is now light inputs (#fffdf7) with dark text. The only open item is the indigo button text color."
+}

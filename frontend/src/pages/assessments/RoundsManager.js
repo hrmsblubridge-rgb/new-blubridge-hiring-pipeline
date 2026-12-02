@@ -141,7 +141,7 @@ function SettingsTab({ f, up, rid }) {
                 {(f.category_quotas || []).map((q, i) => (
                     <div key={i} className="flex gap-2 mb-2">
                         <input className={inpCls + ' flex-1'} list="cat-list" value={q.category} onChange={e => setQuota(i, 'category', e.target.value)} placeholder="category" />
-                        <input type="number" className={inpCls + ' w-24'} value={q.count} onChange={e => setQuota(i, 'count', e.target.value)} />
+                        <input type="number" className={inpCls.replace('w-full', 'w-24 shrink-0')} value={q.count} onChange={e => setQuota(i, 'count', e.target.value)} />
                         <button onClick={() => rmQuota(i)} className="p-2 text-zinc-500 hover:text-rose-400"><Trash size={14} /></button>
                     </div>
                 ))}

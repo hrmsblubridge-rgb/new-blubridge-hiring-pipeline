@@ -23,7 +23,7 @@ export default function AssessmentsHub() {
     const [tab, setTab] = useState('campaigns');
     return (
         <div className="min-h-screen bg-[#0a0a0a] text-white assess-dark" data-testid="assessments-hub">
-            <style>{`.app-shell .assess-dark input,.app-shell .assess-dark textarea,.app-shell .assess-dark select{background:#fffdf7 !important;color:#1a2332 !important;border:1px solid #d6d4c8 !important}.app-shell .assess-dark input::placeholder,.app-shell .assess-dark textarea::placeholder{color:#9a968a !important}.app-shell .assess-dark option{color:#1a2332;background:#fffdf7}`}</style>
+            <style>{`.app-shell .assess-dark input,.app-shell .assess-dark textarea,.app-shell .assess-dark select{background:#fffdf7 !important;color:#1a2332 !important;border:1px solid #d6d4c8 !important}.app-shell .assess-dark input::placeholder,.app-shell .assess-dark textarea::placeholder{color:#9a968a !important}.app-shell .assess-dark option{color:#1a2332;background:#fffdf7}.app-shell .assess-dark button[class*="bg-indigo"],.app-shell .assess-dark button[class*="bg-emerald"],.app-shell .assess-dark button[class*="bg-amber"],.app-shell .assess-dark button[class*="bg-rose"],.app-shell .assess-dark button[class*="bg-slate-8"]{color:#fff !important}`}</style>
             <header className="border-b border-zinc-800 px-8 py-5 flex items-center gap-4">
                 <button onClick={() => navigate('/home')} data-testid="back-btn" className="p-2 hover:bg-zinc-800 rounded"><ArrowLeft size={20} /></button>
                 <div><h1 className="text-xl font-semibold tracking-tight">Online Assessments</h1>
