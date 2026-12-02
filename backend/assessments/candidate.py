@@ -271,7 +271,7 @@ async def candidate_rounds(request: Request):
             state = "available"
         out.append({
             "id": rid, "name": r.get("name"), "description": r.get("description", ""),
-            "instructions": r.get("instructions", ""), "order": r.get("order", idx),
+            "instructions": r.get("instructions", ""), "order": idx + 1,
             "duration_minutes": r.get("duration_minutes"),
             "max_questions": r.get("max_questions"),
             "activity_enforcement": r.get("activity_enforcement", True),
@@ -512,6 +512,13 @@ async def round_result(rid: str, request: Request):
     idx = next((i for i, r in enumerate(rounds) if C.sid(r["_id"]) == rid), None)
     has_next = idx is not None and (idx + 1) < len(rounds)
     res["has_next_round"] = bool(has_next and res.get("shortlisted"))
+    rnd = await db.at_rounds.find_one({"_id": C.oid(rid)}) or {}
+    res["continue_label"] = rnd.get("continue_label", "Continue to Next Round")
+    res["final_label"] = rnd.get("final_label", "Finish")
     if res["has_next_round"]:
         res["next_round"] = {"id": C.sid(rounds[idx + 1]["_id"]), "name": rounds[idx + 1].get("name")}
+    else:
+        # passed the final round → show the completion/thank-you message
+        if res.get("shortlisted"):
+            res["message"] = rnd.get("thank_you_message") or res.get("message")
     return res

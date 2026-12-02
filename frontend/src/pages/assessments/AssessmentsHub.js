@@ -22,7 +22,8 @@ export default function AssessmentsHub() {
     const navigate = useNavigate();
     const [tab, setTab] = useState('campaigns');
     return (
-        <div className="min-h-screen bg-[#0a0a0a] text-white" data-testid="assessments-hub">
+        <div className="min-h-screen bg-[#0a0a0a] text-white assess-dark" data-testid="assessments-hub">
+            <style>{`.assess-dark input,.assess-dark textarea,.assess-dark select,[data-testid="round-editor"] input,[data-testid="round-editor"] textarea,[data-testid="round-editor"] select{color:#fff !important;background:#18181b !important}.assess-dark input::placeholder,.assess-dark textarea::placeholder,[data-testid="round-editor"] input::placeholder{color:#71717a !important}.assess-dark option,[data-testid="round-editor"] option{color:#fff;background:#18181b}`}</style>
             <header className="border-b border-zinc-800 px-8 py-5 flex items-center gap-4">
                 <button onClick={() => navigate('/home')} data-testid="back-btn" className="p-2 hover:bg-zinc-800 rounded"><ArrowLeft size={20} /></button>
                 <div><h1 className="text-xl font-semibold tracking-tight">Online Assessments</h1>
@@ -142,9 +143,20 @@ function CampaignModal({ campaign, onClose }) {
 // ───────── Candidate List ─────────
 function CampaignPicker({ value, onChange, testid }) {
     const [campaigns, setCampaigns] = useState([]);
-    useEffect(() => { ax.get('/campaigns').then(r => { setCampaigns(r.data.campaigns || []); if (!value && r.data.campaigns?.[0]) onChange(r.data.campaigns[0].id); }).catch(() => {}); }, []); // eslint-disable-line
-    return (<select className={inp + ' max-w-xs'} value={value} onChange={e => onChange(e.target.value)} data-testid={testid}>
-        <option value="">Select campaign…</option>{campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>);
+    const [loading, setLoading] = useState(true);
+    const didDefault = useState({ done: false })[0];
+    useEffect(() => {
+        let alive = true;
+        ax.get('/campaigns').then(r => {
+            if (!alive) return;
+            const list = r.data.campaigns || [];
+            setCampaigns(list); setLoading(false);
+            if (!didDefault.done) { didDefault.done = true; onChange(cur => cur || (list[0]?.id || '')); }
+        }).catch(() => setLoading(false));
+        return () => { alive = false; };
+    }, []); // eslint-disable-line
+    return (<select className={inp + ' max-w-xs'} value={value} onChange={e => onChange(e.target.value)} data-testid={testid} disabled={loading}>
+        <option value="">{loading ? 'Loading…' : 'Select campaign…'}</option>{campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>);
 }
 
 function CandidatesTab() {

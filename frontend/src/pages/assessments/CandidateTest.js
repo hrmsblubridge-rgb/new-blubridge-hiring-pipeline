@@ -434,8 +434,8 @@ function ResultScreen({ result, onContinue }) {
             {result.message && <p className="text-sm text-slate-600 mt-4 max-w-md mx-auto" data-testid="result-message">{result.message}</p>}
             <div className="mt-8">
                 {result.has_next_round
-                    ? <button onClick={onContinue} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm">Continue to Next Round</button>
-                    : <button onClick={onContinue} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm">Back to Dashboard</button>}
+                    ? <button onClick={onContinue} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm">{result.continue_label || 'Continue to Next Round'}</button>
+                    : <button onClick={onContinue} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm">{result.final_label || 'Finish'}</button>}
             </div>
         </div>
     );

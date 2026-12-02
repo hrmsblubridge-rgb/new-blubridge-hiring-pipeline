@@ -1,0 +1,42 @@
+{
+  "summary": "Frontend E2E (Playwright, public URL) of Phase 2 Stage 1 reusable rounds. Most of it works. Passed: the 4 top tabs render; Create Rounds (Settings, then save-to-create which enables the other sub-tabs; Question Bank with 2 MCQ + 1 exact_text; Form Builder with a required Full Name field; Instructions; Result Pages; Preview; Publish showing question count and usage count); a second round created and published; campaign create with both rounds (order numbers, up/down, remove and re-add, save, publish, copy link); reuse (round A selected in a second campaign, round card shows 'Used in 2 campaign(s)'); add candidate with temp password; candidate flow (required Full Name is enforced, instructions show the 5s rule, timer counts down, 2/2 shortlisted, Continue to Next Round, round 2 needs no form, 1/2); Results tab (2 attempts, Review shows candidate vs correct answer per question, both CSV exports download); demo campaign 6b0ffc9bf3bf4544bd5bb2b1 is listed and its candidate page loads with Round 1/Round 2; Home, Dashboard and Candidate Journey load. Found 3 functional bugs and 1 critical contrast issue (below).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/assess/candidate/rounds (candidate.py line 274)", "issue": "Returns 'order': r.get('order', idx). New round templates are saved with order=0, so every new round shows as 'Round 0: ...' on the candidate dashboard and instructions. Migrated rounds keep their old order (1, 2), so reordered campaigns show the wrong numbers. CandidateTest.js line 63 also uses r.order === min(order) to decide when to show the form, which is wrong when orders tie or do not match campaign position. Fix: return order = idx + 1 (position in campaign.round_ids)."},
+      {"endpoint": "GET /api/assess/admin/rounds, /rounds-available, /dashboard", "issue": "N+1 count_documents queries per round. GET /rounds takes about 2.6s for only 5 rounds (rounds-available about 1.5s, dashboard about 1.7s). The UI looks stale: after clicking Publish, the 'Published' toast shows but the card still says DRAFT for more than 3s. Use aggregation or $in group-by counts."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "AssessmentsHub CampaignPicker (Candidate List + Results)", "issue": "The default-select effect calls onChange(first campaign) after the async /campaigns fetch, using a stale value ('' from the closure). StrictMode runs the effect twice, and the fetch is slow, so a campaign the user already picked gets reset to the first campaign about 1-4s later. Reproduced: picked TEST_CampMain, and 4s later the picker showed TEST_CampReuse. The candidate I added was saved to the WRONG campaign, and its login on the intended campaign returned 401. Fix: use a ref/functional check (only default if the current value is still empty) or an AbortController cleanup.", "selector": "[data-testid=cand-campaign-picker], [data-testid=results-campaign-picker]", "priority": "HIGH"}
+    ],
+    "integration_issues": [
+      {"flow": "Campaign modal 'Available published rounds'", "issue": "Shows the empty state 'No published rounds yet — create & publish rounds' while /rounds-available is still loading (about 1.5s). There is no loading state, so it misleads the user.", "affected_selectors": ["[data-testid=available-rounds]"]},
+      {"flow": "Candidate final-round result", "issue": "On the last round (no next round) the result shows the shortlist message 'Congratulations! You have qualified for the next round.' with Back to Dashboard. It should use thank_you_message / final_label for the last round.", "affected_selectors": ["[data-testid=result-screen]"]}
+    ],
+    "design_issues": [
+      {"screen": "Online Assessments admin (all modals, round editor, pickers)", "issues": ["CRITICAL contrast: the inputs/selects/textareas (inp / inpCls = bg-[#18181b] text-white) render with computed color rgb(26,35,50) on bg rgb(24,24,27). The global light theme overrides text-white, so typed text in campaign-name-input, campaign-login-select, round-name, the q-* fields, cand-name and the campaign pickers is effectively invisible. Make the inputs light (white bg, slate text) to match the app's light theme, or force the text color.", "The 'Save Campaign' / indigo buttons show dark text on indigo (low contrast) for the same reason.", "The temp-password code is light indigo on white, which is low contrast.", "Results Review shows option ids ('Candidate: a · Correct: b'). Showing the option text would help reviewers."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Fix CampaignPicker so it never overrides the user's selection (stale-closure default + StrictMode double fetch). HIGH: candidates get added to the wrong campaign.",
+    "Fix admin input/select/textarea contrast in AssessmentsHub.js and RoundsManager.js (text is invisible on the dark fields under the light theme). Also fix the button text contrast.",
+    "candidate.py /candidate/rounds: return order = position in campaign (idx+1) instead of the template's 'order'. Update the CandidateTest form-gating check to use the first round in the list.",
+    "Remove the N+1 counts in /rounds, /rounds-available and /dashboard (2.6s latency).",
+    "Add a loading state to the campaign modal's available rounds, and use the thank-you message on the final round's result."
+  ],
+  "critical_code_review_comments": [
+    "CampaignPicker useEffect has eslint-disable and a stale `value` closure. This is the root cause of the picker reset.",
+    "The RoundEditor X/close button, campaign Edit button, reorder up/down/remove buttons, category quota inputs, form-field key/required inputs and the round Duplicate/Deactivate/Archive buttons have no data-testid.",
+    "Question delete in RoundQuestions has no try/catch or confirmation.",
+    "No admin endpoint exists to delete candidates or campaigns, so test cleanup needed direct DB deletes by id."
+  ],
+  "updated_files": ["/app/test_reports/iteration_71.json"],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "~85% (all flows completed; 1 HIGH picker bug, 1 critical contrast issue, round-number bug)"},
+  "seed_data_creation": "Created TEST_RoundA_17813 and TEST_RoundB_17813, TEST_CampMain and TEST_CampReuse, 3 TEST candidates (one on the demo campaign, not attempted), 2 attempts and 1 form response. All were deleted by exact id at the end (leftover: 11 at_audit log rows referencing them). Demo data was not modified.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "In Candidate List/Results, wait about 6s after opening the tab before select_option on the picker, or your choice is reset to the first campaign (the bug). /rounds is slow (2.6s), so wait 3-4s after a publish before checking the card status. The demo candidate's password is unknown. To check the demo flow, add a TEST candidate via POST /api/assess/admin/campaigns/6b0ffc9bf3bf4544bd5bb2b1/candidates (cookie from POST /api/login). The demo dashboard shows Round 1 Aptitude / Round 2 Typed correctly because the migrated rounds have order 1/2."
+}
