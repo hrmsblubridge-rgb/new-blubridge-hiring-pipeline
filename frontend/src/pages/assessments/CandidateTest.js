@@ -1,0 +1,427 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useParams } from 'react-router-dom';
+import axios from 'axios';
+import { toast } from 'sonner';
+import { Clock, Warning, CheckCircle, XCircle, CaretLeft, CaretRight, FloppyDisk, LockKey } from '@phosphor-icons/react';
+
+const API = process.env.REACT_APP_BACKEND_URL;
+
+export default function CandidateTest() {
+    const { campaignId } = useParams();
+    const tokenKey = `assess_token_${campaignId}`;
+    const [token, setToken] = useState(() => localStorage.getItem(tokenKey) || '');
+    const [phase, setPhase] = useState('loading');  // loading|closed|login|dashboard|form|instructions|test|result
+    const [campaign, setCampaign] = useState(null);
+    const [me, setMe] = useState(null);
+    const [rounds, setRounds] = useState([]);
+    const [pendingRound, setPendingRound] = useState(null);
+    const [attempt, setAttempt] = useState(null);
+    const [result, setResult] = useState(null);
+
+    const cax = useCallback((method, path, data) => axios({
+        method, url: `${API}/api/assess${path}`, data,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }), [token]);
+
+    // bootstrap
+    useEffect(() => {
+        (async () => {
+            try {
+                const c = await axios.get(`${API}/api/assess/public/campaign/${campaignId}`);
+                setCampaign(c.data);
+                if (!c.data.open) { setPhase('closed'); return; }
+                if (token) {
+                    try { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadRounds(); setPhase('dashboard'); return; }
+                    catch { localStorage.removeItem(tokenKey); setToken(''); }
+                }
+                setPhase('login');
+            } catch { setPhase('closed'); }
+        })();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [campaignId]);
+
+    const loadRounds = useCallback(async () => {
+        const r = await cax('get', '/candidate/rounds'); setRounds(r.data.rounds || []);
+    }, [cax]);
+
+    if (phase === 'loading') return <Center>Loading…</Center>;
+    if (phase === 'closed') return <Center><div className="text-center"><LockKey size={48} className="mx-auto mb-4 text-slate-400" /><p className="text-lg font-medium text-slate-700">{campaign?.name || 'Assessment'}</p><p className="text-slate-500 mt-2">{campaign?.message || 'This assessment is not currently available.'}</p></div></Center>;
+
+    if (phase === 'login') return <LoginScreen campaign={campaign} campaignId={campaignId} onLogin={async (tok) => {
+        localStorage.setItem(tokenKey, tok); setToken(tok);
+    }} />;
+
+    return (
+        <div className="min-h-screen bg-slate-50 text-slate-900">
+            <Header campaign={campaign} me={me} onLogout={() => { localStorage.removeItem(tokenKey); setToken(''); setPhase('login'); }} />
+            <main className="max-w-3xl mx-auto px-4 py-8">
+                {phase === 'dashboard' && <Dashboard rounds={rounds} onStart={(r) => {
+                    setPendingRound(r);
+                    if (!me?.form_submitted && (me?.campaign?.form_fields?.length || 0) > 0 && r.order === Math.min(...rounds.map(x => x.order))) setPhase('form');
+                    else if (r.state === 'in_progress') resumeRound(r);
+                    else setPhase('instructions');
+                }} />}
+                {phase === 'form' && <FormScreen me={me} cax={cax} onDone={async () => { const m = await cax('get', '/candidate/me'); setMe(m.data); setPhase('instructions'); }} />}
+                {phase === 'instructions' && <Instructions round={pendingRound} onBegin={() => beginRound(pendingRound)} onBack={async () => { await loadRounds(); setPhase('dashboard'); }} />}
+                {phase === 'test' && attempt && <TestScreen attempt={attempt} cax={cax} onFinished={(res) => { setResult(res); setPhase('result'); }} />}
+                {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadRounds(); setPhase('dashboard'); }} />}
+            </main>
+        </div>
+    );
+
+    async function resumeRound(r) {
+        try { const a = await cax('post', `/candidate/rounds/${r.id}/start`); setAttempt(a.data); setPhase('test'); }
+        catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
+    }
+    async function beginRound(r) {
+        try { const a = await cax('post', `/candidate/rounds/${r.id}/start`); setAttempt(a.data); setPhase('test'); }
+        catch (e) { toast.error(e.response?.data?.detail || 'Could not start'); await loadRounds(); setPhase('dashboard'); }
+    }
+}
+
+function Center({ children }) {
+    return <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">{children}</div>;
+}
+function Header({ campaign, me, onLogout }) {
+    return (
+        <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center">
+            <div><div className="font-semibold text-slate-800" data-testid="camp-name">{campaign?.name}</div>
+                <div className="text-xs text-slate-500">{campaign?.job_role}</div></div>
+            {me && <div className="ml-auto flex items-center gap-4"><span className="text-sm text-slate-600" data-testid="cand-name">{me.candidate?.name}</span>
+                <button onClick={onLogout} className="text-xs text-slate-400 hover:text-slate-600">Log out</button></div>}
+        </header>
+    );
+}
+
+// ─────────────────────── Login ───────────────────────
+function LoginScreen({ campaign, campaignId, onLogin }) {
+    const [email, setEmail] = useState('');
+    const [secret, setSecret] = useState('');
+    const [otpSent, setOtpSent] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const method = campaign?.login_method || 'password';
+
+    const requestOtp = async () => {
+        if (!email) { toast.error('Enter your email'); return; }
+        setBusy(true);
+        try {
+            const r = await axios.post(`${API}/api/assess/public/request-otp`, { campaign_id: campaignId, email });
+            setOtpSent(true);
+            if (r.data.dev_otp) toast.success(`Dev OTP: ${r.data.dev_otp}`, { duration: 10000 });
+            else toast.success('If registered, a code was sent.');
+        } catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
+        finally { setBusy(false); }
+    };
+    const submit = async () => {
+        setBusy(true);
+        try {
+            const body = { campaign_id: campaignId, email };
+            if (method === 'password') body.password = secret;
+            else if (method === 'phone') body.phone = secret;
+            else body.otp = secret;
+            const r = await axios.post(`${API}/api/assess/public/login`, body);
+            await onLogin(r.data.token);
+            window.location.reload();
+        } catch (e) { toast.error(e.response?.data?.detail || 'Login failed'); }
+        finally { setBusy(false); }
+    };
+
+    return (
+        <Center>
+            <div className="bg-white border border-slate-200 rounded-2xl shadow-sm w-full max-w-sm p-8" data-testid="login-card">
+                <h1 className="text-xl font-bold text-slate-800">{campaign?.name}</h1>
+                <p className="text-sm text-slate-500 mt-1 mb-6">Sign in to begin your assessment.</p>
+                <label className="block mb-4"><span className="text-xs font-medium text-slate-500 mb-1 block">Email</span>
+                    <input className="finp" data-testid="login-email" value={email} onChange={e => setEmail(e.target.value)} /></label>
+                {method === 'otp' ? (
+                    <>
+                        {!otpSent ? <button onClick={requestOtp} disabled={busy} className="fbtn" data-testid="request-otp">{busy ? 'Sending…' : 'Send Code'}</button> : (
+                            <>
+                                <label className="block mb-4"><span className="text-xs font-medium text-slate-500 mb-1 block">One-Time Code</span>
+                                    <input className="finp" data-testid="login-otp" value={secret} onChange={e => setSecret(e.target.value)} /></label>
+                                <button onClick={submit} disabled={busy} className="fbtn" data-testid="login-submit">Verify & Sign In</button>
+                            </>
+                        )}
+                    </>
+                ) : (
+                    <>
+                        <label className="block mb-5"><span className="text-xs font-medium text-slate-500 mb-1 block">{method === 'phone' ? 'Registered Phone' : 'Password'}</span>
+                            <input type={method === 'phone' ? 'text' : 'password'} className="finp" data-testid="login-secret" value={secret} onChange={e => setSecret(e.target.value)} /></label>
+                        <button onClick={submit} disabled={busy} className="fbtn" data-testid="login-submit">{busy ? 'Signing in…' : 'Sign In'}</button>
+                    </>
+                )}
+            </div>
+            <style>{`.finp{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;font-size:14px;outline:none}.finp:focus{border-color:#4f46e5;box-shadow:0 0 0 3px #e0e7ff}.fbtn{width:100%;background:#4f46e5;color:#fff;border-radius:8px;padding:11px;font-weight:600;font-size:14px}.fbtn:hover{background:#4338ca}.fbtn:disabled{opacity:.6}`}</style>
+        </Center>
+    );
+}
+
+// ─────────────────────── Dashboard ───────────────────────
+const STATE_LABEL = {
+    needs_form: { t: 'Start Round', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Not started', bc: 'bg-slate-100 text-slate-600' },
+    available: { t: 'Start Round', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Available', bc: 'bg-indigo-50 text-indigo-700' },
+    in_progress: { t: 'Resume', c: 'bg-amber-500 hover:bg-amber-600', badge: 'In progress', bc: 'bg-amber-50 text-amber-700' },
+    retake_available: { t: 'Start Retake', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Retake approved', bc: 'bg-emerald-50 text-emerald-700' },
+    completed: { t: null, badge: 'Completed', bc: 'bg-slate-100 text-slate-600' },
+    locked: { t: null, badge: 'Locked', bc: 'bg-slate-100 text-slate-400' },
+};
+
+function Dashboard({ rounds, onStart }) {
+    return (
+        <div data-testid="candidate-dashboard">
+            <h2 className="text-lg font-bold text-slate-800 mb-1">Your Assessment</h2>
+            <p className="text-sm text-slate-500 mb-6">Complete each round in order. You can take a break between rounds.</p>
+            <div className="space-y-4">
+                {rounds.map(r => {
+                    const s = STATE_LABEL[r.state] || STATE_LABEL.locked;
+                    return (
+                        <div key={r.id} className="bg-white border border-slate-200 rounded-xl p-5" data-testid={`round-card-${r.id}`}>
+                            <div className="flex items-start gap-3">
+                                <div className="flex-1 min-w-0">
+                                    <div className="flex items-center gap-2">
+                                        <span className="font-semibold text-slate-800">Round {r.order}: {r.name}</span>
+                                        <span className={`text-[10px] uppercase font-semibold px-2 py-0.5 rounded ${s.bc}`} data-testid={`round-state-${r.id}`}>{s.badge}</span>
+                                    </div>
+                                    <div className="text-xs text-slate-500 mt-1 flex gap-3 flex-wrap">
+                                        <span>{r.duration_minutes} min</span><span>{r.max_questions} questions</span>
+                                        {r.activity_enforcement && <span className="text-amber-600">Screen-activity monitored ({r.inactivity_threshold_seconds}s)</span>}
+                                    </div>
+                                    {r.state === 'completed' && (
+                                        <div className={`mt-3 text-sm rounded-lg px-3 py-2 ${r.shortlisted ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                                            Score {r.score}/{r.max_score} — {r.shortlisted ? r.shortlist_message : r.not_shortlisted_message}
+                                        </div>
+                                    )}
+                                </div>
+                                {s.t && <button onClick={() => onStart(r)} data-testid={`start-round-${r.id}`} className={`${s.c} text-white rounded-lg px-5 py-2.5 text-sm font-medium whitespace-nowrap`}>{s.t}</button>}
+                                {r.state === 'locked' && <span className="text-xs text-slate-400 whitespace-nowrap self-center">Complete previous round</span>}
+                            </div>
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+}
+
+// ─────────────────────── Form ───────────────────────
+function FormScreen({ me, cax, onDone }) {
+    const fields = me?.campaign?.form_fields || [];
+    const [vals, setVals] = useState({});
+    const [busy, setBusy] = useState(false);
+    const submit = async () => {
+        setBusy(true);
+        try { await cax('post', '/candidate/form', { responses: vals }); toast.success('Details saved'); onDone(); }
+        catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
+        finally { setBusy(false); }
+    };
+    return (
+        <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid="form-screen">
+            <h2 className="text-lg font-bold text-slate-800 mb-1">Registration</h2>
+            <p className="text-sm text-slate-500 mb-5">Please fill in your details. This is collected once.</p>
+            <div className="space-y-4">
+                {fields.map(f => (
+                    <label key={f.key} className="block">
+                        <span className="text-xs font-medium text-slate-600 mb-1 block">{f.label}{f.required && ' *'}</span>
+                        {f.type === 'textarea' ? <textarea className="finp" data-testid={`form-${f.key}`} value={vals[f.key] || ''} onChange={e => setVals({ ...vals, [f.key]: e.target.value })} /> :
+                         ['select', 'radio'].includes(f.type) ? (
+                            <select className="finp" data-testid={`form-${f.key}`} value={vals[f.key] || ''} onChange={e => setVals({ ...vals, [f.key]: e.target.value })}>
+                                <option value="">Select…</option>{(f.options || []).map(o => <option key={o} value={o}>{o}</option>)}
+                            </select>
+                         ) : <input type={f.type === 'number' ? 'number' : 'text'} className="finp" data-testid={`form-${f.key}`} value={vals[f.key] || ''} onChange={e => setVals({ ...vals, [f.key]: e.target.value })} />}
+                    </label>
+                ))}
+            </div>
+            <button onClick={submit} disabled={busy} className="fbtn mt-6" data-testid="submit-form">{busy ? 'Saving…' : 'Continue'}</button>
+            <style>{`.finp{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;font-size:14px;outline:none}.finp:focus{border-color:#4f46e5}.fbtn{background:#4f46e5;color:#fff;border-radius:8px;padding:11px 24px;font-weight:600;font-size:14px}.fbtn:hover{background:#4338ca}`}</style>
+        </div>
+    );
+}
+
+// ─────────────────────── Instructions ───────────────────────
+function Instructions({ round, onBegin, onBack }) {
+    const [busy, setBusy] = useState(false);
+    return (
+        <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid="instructions-screen">
+            <button onClick={onBack} className="text-xs text-slate-400 hover:text-slate-600 mb-3">← Back</button>
+            <h2 className="text-lg font-bold text-slate-800 mb-1">Round {round.order}: {round.name}</h2>
+            <p className="text-sm text-slate-500 mb-4">{round.duration_minutes} minutes · {round.max_questions} questions</p>
+            {round.instructions && <div className="text-sm text-slate-700 whitespace-pre-wrap bg-slate-50 rounded-lg p-4 mb-4">{round.instructions}</div>}
+            {round.activity_enforcement && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-4 flex gap-3" data-testid="activity-warning">
+                    <Warning size={20} className="text-amber-600 shrink-0 mt-0.5" />
+                    <div className="text-sm text-amber-800">
+                        <b>Screen-Activity Rule.</b> Keep the assessment window active. If you leave or switch away from the test screen for more than <b>{round.inactivity_threshold_seconds} seconds</b>, the round will be automatically submitted with your saved answers. The timer cannot be paused, and you cannot restart the round without admin approval.
+                    </div>
+                </div>
+            )}
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 mb-5 text-sm text-slate-600">
+                Once you click <b>Begin Test</b>, the timer starts and cannot be paused. You have one attempt.
+            </div>
+            <button onClick={() => { setBusy(true); onBegin(); }} disabled={busy} className="fbtn" data-testid="begin-test">{busy ? 'Starting…' : 'Begin Test'}</button>
+            <style>{`.fbtn{background:#4f46e5;color:#fff;border-radius:8px;padding:11px 28px;font-weight:600;font-size:14px}.fbtn:hover{background:#4338ca}.fbtn:disabled{opacity:.6}`}</style>
+        </div>
+    );
+}
+
+// ─────────────────────── Test ───────────────────────
+function TestScreen({ attempt, cax, onFinished }) {
+    const [questions] = useState(attempt.questions);
+    const [answers, setAnswers] = useState(() => {
+        const m = {}; attempt.questions.forEach(q => { if (q.answer) m[q.q_id] = q.answer; }); return m;
+    });
+    const [idx, setIdx] = useState(0);
+    const [remaining, setRemaining] = useState(attempt.remaining_seconds);
+    const [saving, setSaving] = useState(false);
+    const [confirmSubmit, setConfirmSubmit] = useState(false);
+    const aid = attempt.id;
+    const roundId = attempt.round_id;
+    const finishedRef = useRef(false);
+
+    const finalize = useCallback(async (res) => {
+        if (finishedRef.current) return; finishedRef.current = true;
+        // enrich with next-round info + configured message
+        try { const rr = await cax('get', `/candidate/rounds/${roundId}/result`); onFinished({ ...res, ...rr.data }); }
+        catch { onFinished(res); }
+    }, [onFinished, cax, roundId]);
+
+    const loadResultAndFinish = useCallback(async () => {
+        try { await cax('post', `/candidate/attempts/${aid}/submit`); } catch {}
+        finalize({ status: 'submitted' });
+    }, [aid, cax, finalize]);
+
+    // countdown
+    useEffect(() => {
+        const t = setInterval(() => setRemaining(s => { if (s <= 1) { clearInterval(t); loadResultAndFinish(); return 0; } return s - 1; }), 1000);
+        return () => clearInterval(t);
+    }, [loadResultAndFinish]);
+
+    // periodic re-sync with server deadline (authoritative)
+    useEffect(() => {
+        const t = setInterval(async () => {
+            try { const g = await cax('get', `/candidate/attempts/${aid}`);
+                if (g.data.status !== 'in_progress') finalize({ status: g.data.status });
+                else setRemaining(g.data.remaining_seconds);
+            } catch {}
+        }, 20000);
+        return () => clearInterval(t);
+    }, [aid, cax, finalize]);
+
+    // screen-activity detection
+    useEffect(() => {
+        if (!attempt.activity_enforced) return;
+        const report = async (event) => {
+            try { const r = await cax('post', `/candidate/attempts/${aid}/activity`, { event });
+                if (r.data.auto_submitted) { toast.error('Round auto-submitted — you left the test screen.');
+                    finalize({ status: 'auto_submitted_inactive' });
+                }
+            } catch {}
+        };
+        const onVis = () => report(document.hidden ? 'hidden' : 'visible');
+        const onBlur = () => report('blur');
+        const onFocus = () => report('focus');
+        document.addEventListener('visibilitychange', onVis);
+        window.addEventListener('blur', onBlur);
+        window.addEventListener('focus', onFocus);
+        return () => { document.removeEventListener('visibilitychange', onVis); window.removeEventListener('blur', onBlur); window.removeEventListener('focus', onFocus); };
+    }, [aid, cax, attempt.activity_enforced, finalize]);
+
+    const save = async (q_id, payload) => {
+        setSaving(true);
+        try { await cax('post', `/candidate/attempts/${aid}/answer`, { q_id, ...payload }); }
+        catch (e) { if (e.response?.status === 409) loadResultAndFinish(); }
+        finally { setSaving(false); }
+    };
+    const setMcq = (q, opt) => { const a = { selected_option_id: opt }; setAnswers({ ...answers, [q.q_id]: a }); save(q.q_id, a); };
+    const setText = (q, text) => { setAnswers({ ...answers, [q.q_id]: { text } }); };
+    const blurText = (q) => { const a = answers[q.q_id]; if (a) save(q.q_id, { text: a.text }); };
+
+    const submit = async () => {
+        try { await cax('post', `/candidate/attempts/${aid}/submit`); finalize({ status: 'submitted' }); }
+        catch (e) { toast.error('Submit failed'); }
+    };
+
+    const q = questions[idx];
+    const answered = questions.filter(x => answers[x.q_id] && (answers[x.q_id].selected_option_id || answers[x.q_id].text)).length;
+    const mm = String(Math.floor(remaining / 60)).padStart(2, '0');
+    const ss = String(remaining % 60).padStart(2, '0');
+    const lowTime = remaining <= 60;
+
+    return (
+        <div data-testid="test-screen">
+            <div className="flex items-center justify-between mb-5 sticky top-0 bg-slate-50 py-2 z-10">
+                <div className="text-sm text-slate-500">Question <b className="text-slate-800">{idx + 1}</b> of {questions.length} · {answered} answered</div>
+                <div className={`flex items-center gap-2 font-mono font-semibold px-3 py-1.5 rounded-lg ${lowTime ? 'bg-rose-100 text-rose-700' : 'bg-slate-200 text-slate-700'}`} data-testid="timer">
+                    <Clock size={16} /> {mm}:{ss}
+                </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid="question-card">
+                <div className="flex items-center justify-between mb-3">
+                    <span className="text-xs font-semibold uppercase text-indigo-600">{q.category}</span>
+                    <span className="text-xs text-slate-400 flex items-center gap-1">{saving ? <>Saving…</> : <><FloppyDisk size={13} /> Saved</>}</span>
+                </div>
+                <p className="text-base text-slate-800 mb-5" data-testid="question-text">{q.text}</p>
+                {q.image_url && <img src={q.image_url} alt="" className="max-h-56 rounded-lg mb-5 border border-slate-200" />}
+                {q.type === 'mcq' ? (
+                    <div className="space-y-2.5" data-testid="options">
+                        {q.options.map(o => {
+                            const sel = answers[q.q_id]?.selected_option_id === o.id;
+                            return (
+                                <button key={o.id} onClick={() => setMcq(q, o.id)} data-testid={`option-${o.id}`}
+                                    className={`w-full text-left px-4 py-3 rounded-lg border transition-colors flex items-center gap-3 ${sel ? 'border-indigo-500 bg-indigo-50' : 'border-slate-200 hover:border-slate-300'}`}>
+                                    <span className={`w-5 h-5 rounded-full border-2 shrink-0 ${sel ? 'border-indigo-500 bg-indigo-500' : 'border-slate-300'}`} />
+                                    <span className="text-sm text-slate-700">{o.text}</span>
+                                </button>
+                            );
+                        })}
+                    </div>
+                ) : (
+                    q.type === 'long_text'
+                        ? <textarea className="w-full border border-slate-300 rounded-lg p-3 text-sm outline-none focus:border-indigo-500" rows={5} data-testid="text-answer" value={answers[q.q_id]?.text || ''} onChange={e => setText(q, e.target.value)} onBlur={() => blurText(q)} />
+                        : <input className="w-full border border-slate-300 rounded-lg p-3 text-sm outline-none focus:border-indigo-500" data-testid="text-answer" value={answers[q.q_id]?.text || ''} onChange={e => setText(q, e.target.value)} onBlur={() => blurText(q)} />
+                )}
+            </div>
+
+            <div className="flex items-center justify-between mt-5">
+                <button onClick={() => setIdx(i => Math.max(0, i - 1))} disabled={idx === 0} data-testid="prev-btn"
+                    className="flex items-center gap-1 px-4 py-2.5 rounded-lg border border-slate-300 text-sm font-medium text-slate-600 disabled:opacity-40 bg-white"><CaretLeft size={15} /> Previous</button>
+                {idx < questions.length - 1
+                    ? <button onClick={() => setIdx(i => Math.min(questions.length - 1, i + 1))} data-testid="next-btn" className="flex items-center gap-1 px-5 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-medium">Next <CaretRight size={15} /></button>
+                    : <button onClick={() => setConfirmSubmit(true)} data-testid="submit-test-btn" className="px-6 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">Submit Test</button>}
+            </div>
+
+            {confirmSubmit && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+                    <div className="bg-white rounded-xl p-6 max-w-sm w-full" data-testid="confirm-submit">
+                        <h3 className="font-semibold text-slate-800 mb-2">Submit your test?</h3>
+                        <p className="text-sm text-slate-500 mb-5">You answered {answered} of {questions.length} questions. You cannot change answers after submitting.</p>
+                        <div className="flex gap-3">
+                            <button onClick={submit} data-testid="confirm-submit-yes" className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium text-sm">Submit</button>
+                            <button onClick={() => setConfirmSubmit(false)} className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm">Keep going</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+// ─────────────────────── Result ───────────────────────
+function ResultScreen({ result, onContinue }) {
+    const good = result.shortlisted;
+    return (
+        <div className="bg-white border border-slate-200 rounded-xl p-8 text-center" data-testid="result-screen">
+            {good ? <CheckCircle size={56} className="mx-auto text-emerald-500 mb-4" weight="fill" /> : <XCircle size={56} className="mx-auto text-slate-400 mb-4" weight="fill" />}
+            <h2 className="text-xl font-bold text-slate-800">Round Complete</h2>
+            {result.submission_reason === 'AUTO_SUBMITTED_SCREEN_INACTIVE' && <p className="text-sm text-amber-600 mt-1">Auto-submitted — you left the test screen.</p>}
+            {result.submission_reason === 'TIME_EXPIRED' && <p className="text-sm text-amber-600 mt-1">Auto-submitted — time expired.</p>}
+            {typeof result.score === 'number' && <p className="text-3xl font-bold text-slate-800 mt-4" data-testid="result-score">{result.score}<span className="text-lg text-slate-400">/{result.max_score}</span></p>}
+            {result.message && <p className="text-sm text-slate-600 mt-4 max-w-md mx-auto" data-testid="result-message">{result.message}</p>}
+            <div className="mt-8">
+                {result.has_next_round
+                    ? <button onClick={onContinue} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm">Continue to Next Round</button>
+                    : <button onClick={onContinue} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm">Back to Dashboard</button>}
+            </div>
+        </div>
+    );
+}

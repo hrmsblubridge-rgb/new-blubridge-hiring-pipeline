@@ -14,7 +14,7 @@ import {
     ChartBar, FileText, CalendarCheck, PencilLine, Table, MagnifyingGlass,
     Briefcase, FolderOpen, GraduationCap, CalendarBlank, ShieldCheck,
     WhatsappLogo, EnvelopeSimple, Flask, UserMinus, Users, PhoneCall, MapPin,
-    UserCircleGear,
+    UserCircleGear, Exam,
 } from '@phosphor-icons/react';
 
 export const MODULES = [
@@ -29,6 +29,8 @@ export const MODULES = [
     { label: 'Manual OTP Verify', desc: 'Mark a candidate as Attended (otp_verified=true) by email + phone', icon: ShieldCheck, path: '/manual-otp-verify', tone: 'orange' },
     // iter177 — New Edit Applicant Information module.
     { label: 'Edit Applicant Information', desc: 'Search any applicant by phone or email and edit their profile, status or schedule', icon: UserCircleGear, path: '/edit-applicant', tone: 'navy' },
+    // iter178 — Online Test & Assessment module (dev-only feature flag).
+    { label: 'Online Assessments', desc: 'Create test campaigns, rounds, question banks and review candidate results', icon: Exam, path: '/assessments', tone: 'indigo' },
     { label: 'Missing Applicants', desc: 'Shortlisted-but-not-scheduled · Scheduled-but-not-attended — filter and export', icon: UserMinus, path: '/missing-applicants', tone: 'rose' },
     { label: 'Tester Credentials', desc: 'Manage QA email/phone pairs that bypass the 6-month registration cooldown', icon: Flask, path: '/tester-credentials', tone: 'pink' },
     { label: 'Create Job Roles', desc: 'Define and manage job titles', icon: Briefcase, path: '/manage-job-roles', tone: 'navy' },

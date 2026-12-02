@@ -4622,6 +4622,20 @@ try:
     from bb_edit import edit_router, init_edit
     init_edit(db, get_current_user)
     app.include_router(edit_router)
+
+    # iter178 — Online Test & Assessment module (isolated at_* collections).
+    from assessments import (
+        admin_router as assess_admin_router,
+        candidate_router as assess_candidate_router,
+        init_assessments, ensure_assess_indexes, start_sweeper,
+        ASSESSMENTS_ENABLED,
+    )
+    if ASSESSMENTS_ENABLED:
+        init_assessments(db, get_current_user)
+        app.include_router(assess_admin_router)
+        app.include_router(assess_candidate_router)
+        app.add_event_handler("startup", ensure_assess_indexes)
+        app.add_event_handler("startup", start_sweeper)
 except Exception:
     import traceback
     traceback.print_exc()

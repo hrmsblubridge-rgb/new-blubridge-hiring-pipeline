@@ -44,6 +44,9 @@ import InterviewAvailabilitySettings from "./pages/ai-calling/InterviewAvailabil
 import TeamScore from "./pages/TeamScore";
 import Profile from "./pages/Profile";
 import PublicJobView from "./pages/PublicJobView";
+import AssessmentsHub from "./pages/assessments/AssessmentsHub";
+import CampaignDetail from "./pages/assessments/CampaignDetail";
+import CandidateTest from "./pages/assessments/CandidateTest";
 import { Toaster } from "./components/ui/sonner";
 
 function App() {
@@ -77,6 +80,8 @@ function App() {
                         <Route path="/manual-alerts" element={<ProtectedRoute><ManualAlerts /></ProtectedRoute>} />
                         <Route path="/manual-otp-verify" element={<ProtectedRoute><ManualOtpVerify /></ProtectedRoute>} />
                         <Route path="/edit-applicant" element={<ProtectedRoute><EditApplicantInfo /></ProtectedRoute>} />
+                        <Route path="/assessments" element={<ProtectedRoute><AssessmentsHub /></ProtectedRoute>} />
+                        <Route path="/assessments/:campaignId" element={<ProtectedRoute><CampaignDetail /></ProtectedRoute>} />
                         <Route path="/otp-correction-requests" element={<ProtectedRoute><OtpCorrectionRequests /></ProtectedRoute>} />
                         <Route path="/missing-applicants" element={<ProtectedRoute><MissingApplicants /></ProtectedRoute>} />
                         <Route path="/team-score" element={<ProtectedRoute><TeamScore /></ProtectedRoute>} />
@@ -95,6 +100,7 @@ function App() {
                         <Route path="/ai-consent" element={<AiConsentManage />} />
                         <Route path="/ai-consent/*" element={<AiConsentManage />} />
                         <Route path="/jobs/view/:openingId" element={<PublicJobView />} />
+                        <Route path="/assessment/:campaignId" element={<CandidateTest />} />
                         <Route path="/" element={<Navigate to="/home" replace />} />
                         <Route path="*" element={<Navigate to="/home" replace />} />
                     </Routes>
