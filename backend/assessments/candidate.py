@@ -180,11 +180,12 @@ async def candidate_me(request: Request):
     db, cand, camp = await _load_ctx(request)
     cid = C.sid(camp["_id"])
     form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": C.sid(cand["_id"])})
+    form_fields = await _first_round_form(db, cid)
     return {
         "candidate": {"id": C.sid(cand["_id"]), "name": cand.get("name"), "email": cand.get("email")},
         "campaign": {"id": cid, "name": camp.get("name"), "description": camp.get("description", ""),
                      "job_role": camp.get("job_role", ""), "general_instructions": camp.get("general_instructions", ""),
-                     "form_fields": sorted(camp.get("form_fields", []), key=lambda f: f.get("order", 0))},
+                     "form_fields": form_fields},
         "form_submitted": bool(form),
     }
 
@@ -196,8 +197,8 @@ async def submit_form(body: FormIn, request: Request):
     existing = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": C.sid(cand["_id"])})
     if existing:
         return {"ok": True, "already_submitted": True}
-    # validate required fields
-    fields = camp.get("form_fields", [])
+    # validate required fields (from the first round's form)
+    fields = await _first_round_form(db, cid)
     for f in fields:
         if f.get("required") and not str(body.responses.get(f["key"], "")).strip():
             raise HTTPException(400, f"{f.get('label') or f['key']} is required")
@@ -213,13 +214,25 @@ async def submit_form(body: FormIn, request: Request):
 
 
 async def _published_rounds(db, cid: str) -> List[Dict[str, Any]]:
-    return await db.at_rounds.find({"campaign_id": cid, "status": "published"}).sort("order", 1).to_list(1000)
+    """Ordered published+active rounds selected by the campaign."""
+    camp = await db.at_campaigns.find_one({"_id": C.oid(cid)})
+    rounds = []
+    for rid in (camp.get("round_ids") if camp else []) or []:
+        r = await db.at_rounds.find_one({"_id": C.oid(rid), "status": "published", "active": True})
+        if r:
+            rounds.append(r)
+    return rounds
 
 
-def _form_ok(camp: Dict[str, Any], form_doc) -> bool:
-    """Form is satisfied if the campaign defines no form fields, or the
-    candidate already submitted it."""
-    if not (camp.get("form_fields") or []):
+async def _first_round_form(db, cid: str) -> List[Dict[str, Any]]:
+    rounds = await _published_rounds(db, cid)
+    if rounds and (rounds[0].get("form_fields") or []):
+        return sorted(rounds[0]["form_fields"], key=lambda f: f.get("order", 0))
+    return []
+
+
+def _form_ok(form_fields: List[Dict[str, Any]], form_doc) -> bool:
+    if not form_fields:
         return True
     return bool(form_doc)
 
@@ -230,7 +243,8 @@ async def candidate_rounds(request: Request):
     cid = C.sid(camp["_id"])
     candid = C.sid(cand["_id"])
     form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": candid})
-    form_ok = _form_ok(camp, form)
+    form_fields = await _first_round_form(db, cid)
+    form_ok = _form_ok(form_fields, form)
     rounds = await _published_rounds(db, cid)
     out = []
     prev_ok = True  # first round gated only by form
@@ -303,11 +317,12 @@ async def start_round(rid: str, request: Request):
     await _assert_open(db, camp)
     cid = C.sid(camp["_id"])
     candid = C.sid(cand["_id"])
-    rnd = await db.at_rounds.find_one({"_id": C.oid(rid), "campaign_id": cid, "status": "published"})
-    if not rnd:
+    rnd = await db.at_rounds.find_one({"_id": C.oid(rid), "status": "published", "active": True})
+    if not rnd or rid not in ((camp.get("round_ids")) or []):
         raise HTTPException(404, "Round not available")
     form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": candid})
-    if not _form_ok(camp, form):
+    form_fields = await _first_round_form(db, cid)
+    if not _form_ok(form_fields, form):
         raise HTTPException(400, "Please complete the registration form first")
 
     # resume active attempt (idempotent)

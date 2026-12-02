@@ -2,148 +2,245 @@ import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { ArrowLeft, Plus, Exam, Users, ChartLineUp, Warning, X, CaretRight } from '@phosphor-icons/react';
+import { ArrowLeft, Plus, X, Copy, DownloadSimple, Key, CaretUp, CaretDown, Exam, ListChecks, Users, ChartBar } from '@phosphor-icons/react';
+import RoundsManager from './RoundsManager';
 
 const API = process.env.REACT_APP_BACKEND_URL;
 const ax = axios.create({ baseURL: `${API}/api/assess/admin`, withCredentials: true });
+const err = (e, f) => toast.error(e.response?.data?.detail || f || 'Failed');
+const inp = 'w-full bg-[#18181b] border border-[#27272a] rounded-md px-3 py-2 text-sm text-white outline-none focus:border-indigo-500';
+const STATUS = { draft: 'bg-zinc-800 text-zinc-300', published: 'bg-emerald-900/40 text-emerald-300', paused: 'bg-amber-900/40 text-amber-300', closed: 'bg-rose-900/40 text-rose-300' };
 
-const STATUS_STYLE = {
-    draft: 'bg-zinc-800 text-zinc-300 border-zinc-700',
-    published: 'bg-emerald-900/40 text-emerald-300 border-emerald-700',
-    paused: 'bg-amber-900/40 text-amber-300 border-amber-700',
-    closed: 'bg-rose-900/40 text-rose-300 border-rose-700',
-};
-
-const LOGIN_LABEL = { password: 'Email + Password', phone: 'Email + Phone', otp: 'Email + OTP' };
+const TABS = [
+    { k: 'campaigns', label: 'Test Campaigns', icon: Exam },
+    { k: 'rounds', label: 'Create Rounds', icon: ListChecks },
+    { k: 'candidates', label: 'Candidate List', icon: Users },
+    { k: 'results', label: 'Results', icon: ChartBar },
+];
 
 export default function AssessmentsHub() {
     const navigate = useNavigate();
-    const [stats, setStats] = useState(null);
-    const [campaigns, setCampaigns] = useState([]);
-    const [loading, setLoading] = useState(true);
-    const [showCreate, setShowCreate] = useState(false);
-    const [form, setForm] = useState({ name: '', description: '', job_role: '', login_method: 'password' });
-    const [saving, setSaving] = useState(false);
-
-    const load = useCallback(async () => {
-        setLoading(true);
-        try {
-            const [d, c] = await Promise.all([ax.get('/dashboard'), ax.get('/campaigns')]);
-            setStats(d.data); setCampaigns(c.data.campaigns || []);
-        } catch (e) { toast.error('Failed to load assessments'); }
-        finally { setLoading(false); }
-    }, []);
-    useEffect(() => { load(); }, [load]);
-
-    const create = async () => {
-        if (!form.name.trim()) { toast.error('Campaign name is required'); return; }
-        setSaving(true);
-        try {
-            const r = await ax.post('/campaigns', form);
-            toast.success('Campaign created');
-            setShowCreate(false); setForm({ name: '', description: '', job_role: '', login_method: 'password' });
-            navigate(`/assessments/${r.data.id}`);
-        } catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
-        finally { setSaving(false); }
-    };
-
-    const STAT = [
-        { k: 'campaigns', label: 'Campaigns', icon: Exam },
-        { k: 'candidates', label: 'Candidates', icon: Users },
-        { k: 'completed_attempts', label: 'Completed Attempts', icon: ChartLineUp },
-        { k: 'incidents', label: 'Activity Incidents', icon: Warning },
-    ];
-
+    const [tab, setTab] = useState('campaigns');
     return (
         <div className="min-h-screen bg-[#0a0a0a] text-white" data-testid="assessments-hub">
             <header className="border-b border-zinc-800 px-8 py-5 flex items-center gap-4">
                 <button onClick={() => navigate('/home')} data-testid="back-btn" className="p-2 hover:bg-zinc-800 rounded"><ArrowLeft size={20} /></button>
-                <div>
-                    <h1 className="text-xl font-semibold tracking-tight">Online Assessments</h1>
-                    <p className="text-xs text-zinc-500">Development module · isolated from the hiring pipeline</p>
-                </div>
-                <button onClick={() => setShowCreate(true)} data-testid="new-campaign-btn" className="ml-auto flex items-center gap-2 px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium"><Plus size={16} /> New Campaign</button>
+                <div><h1 className="text-xl font-semibold tracking-tight">Online Assessments</h1>
+                    <p className="text-xs text-zinc-500">Development module · isolated from the hiring pipeline</p></div>
             </header>
-
+            <div className="border-b border-zinc-800 px-6 flex gap-1 overflow-x-auto">
+                {TABS.map(t => (<button key={t.k} onClick={() => setTab(t.k)} data-testid={`tab-${t.k}`}
+                    className={`flex items-center gap-2 px-5 py-3 text-sm whitespace-nowrap border-b-2 ${tab === t.k ? 'border-indigo-500 text-white' : 'border-transparent text-zinc-500 hover:text-zinc-300'}`}>
+                    <t.icon size={16} weight="duotone" /> {t.label}</button>))}
+            </div>
             <main className="max-w-6xl mx-auto px-6 py-8">
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-10" data-testid="stats-row">
-                    {STAT.map(s => (
-                        <div key={s.k} className="bg-zinc-900 border border-zinc-800 rounded-lg p-5">
-                            <s.icon size={22} className="text-indigo-400 mb-3" weight="duotone" />
-                            <div className="text-3xl font-bold" data-testid={`stat-${s.k}`}>{stats ? stats[s.k] : '—'}</div>
-                            <div className="text-xs text-zinc-500 mt-1">{s.label}</div>
-                        </div>
-                    ))}
-                </div>
-
-                <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-400 mb-4">Campaigns</h2>
-                {loading ? <div className="text-center py-20 text-zinc-500">Loading…</div> :
-                 campaigns.length === 0 ? (
-                    <div className="text-center py-20 text-zinc-600" data-testid="empty-campaigns">
-                        <Exam size={48} className="mx-auto mb-4 text-zinc-700" weight="duotone" />
-                        <p>No campaigns yet. Create your first assessment campaign.</p>
-                    </div>
-                 ) : (
-                    <div className="space-y-3" data-testid="campaign-list">
-                        {campaigns.map(c => (
-                            <button key={c.id} onClick={() => navigate(`/assessments/${c.id}`)} data-testid={`campaign-${c.id}`}
-                                className="w-full text-left bg-zinc-900 border border-zinc-800 hover:border-indigo-700 rounded-lg px-5 py-4 flex items-center gap-4 transition-colors">
-                                <div className="min-w-0 flex-1">
-                                    <div className="flex items-center gap-3">
-                                        <span className="font-medium truncate">{c.name}</span>
-                                        <span className={`px-2 py-0.5 text-[10px] uppercase tracking-wide font-semibold rounded border ${STATUS_STYLE[c.status] || STATUS_STYLE.draft}`}>{c.status}</span>
-                                    </div>
-                                    <div className="text-xs text-zinc-500 mt-1 flex gap-4 flex-wrap">
-                                        <span>{c.job_role || 'No role'}</span>
-                                        <span>{LOGIN_LABEL[c.login_method]}</span>
-                                        <span>{c.round_count} rounds</span>
-                                        <span>{c.candidate_count} candidates</span>
-                                    </div>
-                                </div>
-                                <CaretRight size={18} className="text-zinc-600 shrink-0" />
-                            </button>
-                        ))}
-                    </div>
-                 )}
+                {tab === 'campaigns' && <CampaignsTab />}
+                {tab === 'rounds' && <RoundsManager />}
+                {tab === 'candidates' && <CandidatesTab />}
+                {tab === 'results' && <ResultsTab />}
             </main>
-
-            {showCreate && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" data-testid="create-modal">
-                    <div className="bg-zinc-950 border border-zinc-800 rounded-lg w-full max-w-md p-6">
-                        <div className="flex items-center justify-between mb-5">
-                            <h3 className="text-lg font-semibold">New Campaign</h3>
-                            <button onClick={() => setShowCreate(false)} className="p-1 hover:bg-zinc-800 rounded"><X size={18} /></button>
-                        </div>
-                        <div className="space-y-4">
-                            <Field label="Campaign Name *">
-                                <input data-testid="campaign-name-input" className="inp" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. BluBridge Technical Assessment" />
-                            </Field>
-                            <Field label="Job Role">
-                                <input data-testid="campaign-role-input" className="inp" value={form.job_role} onChange={e => setForm({ ...form, job_role: e.target.value })} />
-                            </Field>
-                            <Field label="Description">
-                                <textarea data-testid="campaign-desc-input" className="inp" rows={2} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} />
-                            </Field>
-                            <Field label="Candidate Login Method">
-                                <select data-testid="campaign-login-select" className="inp" value={form.login_method} onChange={e => setForm({ ...form, login_method: e.target.value })}>
-                                    <option value="password">Email + Unique Password</option>
-                                    <option value="phone">Email + Registered Phone</option>
-                                    <option value="otp">Email + OTP (mocked)</option>
-                                </select>
-                            </Field>
-                        </div>
-                        <div className="flex gap-3 mt-6">
-                            <button onClick={create} disabled={saving} data-testid="create-campaign-submit" className="flex-1 py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium disabled:opacity-50">{saving ? 'Creating…' : 'Create Campaign'}</button>
-                            <button onClick={() => setShowCreate(false)} className="px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 rounded">Cancel</button>
-                        </div>
-                    </div>
-                </div>
-            )}
-            <style>{`.inp{width:100%;background:#18181b;border:1px solid #27272a;border-radius:6px;padding:8px 12px;font-size:14px;color:#fff;outline:none}.inp:focus{border-color:#6366f1}`}</style>
         </div>
     );
 }
 
-function Field({ label, children }) {
-    return (<label className="block"><span className="text-xs text-zinc-400 mb-1.5 block">{label}</span>{children}</label>);
+function Field({ label, children }) { return (<label className="block mb-4"><span className="text-xs text-zinc-400 mb-1.5 block">{label}</span>{children}</label>); }
+function Modal({ title, onClose, children, wide }) {
+    return (<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+        <div className={`bg-zinc-950 border border-zinc-800 rounded-lg w-full ${wide ? 'max-w-2xl' : 'max-w-md'} max-h-[90vh] overflow-y-auto p-6`}>
+            <div className="flex justify-between mb-5"><h3 className="text-lg font-semibold">{title}</h3><button onClick={onClose}><X size={18} /></button></div>
+            {children}</div></div>);
+}
+
+// ───────── Test Campaigns ─────────
+function CampaignsTab() {
+    const [stats, setStats] = useState(null);
+    const [campaigns, setCampaigns] = useState([]);
+    const [editing, setEditing] = useState(null);
+    const load = useCallback(async () => {
+        try { const [d, c] = await Promise.all([ax.get('/dashboard'), ax.get('/campaigns')]); setStats(d.data); setCampaigns(c.data.campaigns || []); } catch (e) { err(e); }
+    }, []);
+    useEffect(() => { load(); }, [load]);
+    const setStatus = async (id, status) => { try { await ax.post(`/campaigns/${id}/status`, { status }); toast.success(status); load(); } catch (e) { err(e); } };
+    const copyLink = (id) => { navigator.clipboard.writeText(`${window.location.origin}/assessment/${id}`); toast.success('Candidate link copied'); };
+    const STAT = [['campaigns', 'Campaigns'], ['candidates', 'Candidates'], ['completed_attempts', 'Completed'], ['incidents', 'Incidents']];
+    return (
+        <div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8" data-testid="stats-row">
+                {STAT.map(([k, l]) => (<div key={k} className="bg-zinc-900 border border-zinc-800 rounded-lg p-5">
+                    <div className="text-3xl font-bold" data-testid={`stat-${k}`}>{stats ? stats[k] : '—'}</div><div className="text-xs text-zinc-500 mt-1">{l}</div></div>))}
+            </div>
+            <div className="flex justify-between items-center mb-4">
+                <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">Campaigns</h2>
+                <button onClick={() => setEditing({ name: '', job_role: '', description: '', login_method: 'password', round_ids: [], form_fields: [] })} data-testid="new-campaign-btn" className="flex items-center gap-2 px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium"><Plus size={16} /> New Campaign</button>
+            </div>
+            {campaigns.length === 0 ? <div className="text-center py-16 text-zinc-600" data-testid="empty-campaigns">No campaigns yet.</div> : (
+                <div className="space-y-3" data-testid="campaign-list">
+                    {campaigns.map(c => (<div key={c.id} className="bg-zinc-900 border border-zinc-800 rounded-lg px-5 py-4" data-testid={`campaign-${c.id}`}>
+                        <div className="flex items-center gap-3 flex-wrap">
+                            <span className="font-medium">{c.name}</span>
+                            <span className={`px-2 py-0.5 text-[10px] uppercase font-semibold rounded ${STATUS[c.status] || STATUS.draft}`} data-testid={`campaign-status-${c.id}`}>{c.status}</span>
+                            <div className="ml-auto flex gap-2">
+                                <button onClick={() => copyLink(c.id)} data-testid={`copy-link-${c.id}`} className="flex items-center gap-1 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs"><Copy size={13} /> Link</button>
+                                <button onClick={() => setEditing(c)} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">Edit</button>
+                                {c.status !== 'published' && <button onClick={() => setStatus(c.id, 'published')} data-testid={`publish-campaign-${c.id}`} className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 rounded text-xs font-medium">Publish</button>}
+                                {c.status === 'published' && <button onClick={() => setStatus(c.id, 'paused')} className="px-3 py-1.5 bg-amber-700 hover:bg-amber-600 rounded text-xs">Pause</button>}
+                                {c.status === 'paused' && <button onClick={() => setStatus(c.id, 'published')} className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 rounded text-xs">Resume</button>}
+                            </div>
+                        </div>
+                        <div className="text-xs text-zinc-500 mt-2 flex gap-4 flex-wrap"><span>{c.job_role || 'No role'}</span><span>{c.login_method} login</span><span>{c.round_count} rounds</span><span>{c.candidate_count} candidates</span></div>
+                    </div>))}
+                </div>
+            )}
+            {editing && <CampaignModal campaign={editing} onClose={() => { setEditing(null); load(); }} />}
+        </div>
+    );
+}
+
+function CampaignModal({ campaign, onClose }) {
+    const [f, setF] = useState({ ...campaign, round_ids: campaign.round_ids || [] });
+    const [avail, setAvail] = useState([]);
+    const up = (k, v) => setF({ ...f, [k]: v });
+    useEffect(() => { ax.get('/rounds-available').then(r => setAvail(r.data.rounds || [])).catch(() => {}); }, []);
+    const toggle = (rid) => up('round_ids', f.round_ids.includes(rid) ? f.round_ids.filter(x => x !== rid) : [...f.round_ids, rid]);
+    const move = (i, d) => { const a = [...f.round_ids]; const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; up('round_ids', a); };
+    const save = async () => {
+        if (!f.name.trim()) { toast.error('Name required'); return; }
+        try { if (f.id) await ax.put(`/campaigns/${f.id}`, f); else await ax.post('/campaigns', f); toast.success('Saved'); onClose(); } catch (e) { err(e); }
+    };
+    const nameOf = (rid) => avail.find(r => r.id === rid)?.name || '(unpublished round)';
+    return (
+        <Modal title={f.id ? 'Edit Campaign' : 'New Campaign'} onClose={onClose} wide>
+            <div className="grid grid-cols-2 gap-4">
+                <Field label="Campaign Name *"><input className={inp} data-testid="campaign-name-input" value={f.name} onChange={e => up('name', e.target.value)} /></Field>
+                <Field label="Job Role"><input className={inp} value={f.job_role} onChange={e => up('job_role', e.target.value)} /></Field>
+            </div>
+            <Field label="Description"><textarea className={inp} rows={2} value={f.description} onChange={e => up('description', e.target.value)} /></Field>
+            <Field label="Candidate Login Method"><select className={inp} data-testid="campaign-login-select" value={f.login_method} onChange={e => up('login_method', e.target.value)}>
+                <option value="password">Email + Unique Password</option><option value="phone">Email + Registered Phone</option><option value="otp">Email + OTP (mocked)</option></select></Field>
+            <div className="mb-4">
+                <span className="text-xs text-zinc-400 mb-1.5 block">Selected Rounds (in order) — the first round's form is collected once</span>
+                <div className="border border-zinc-800 rounded-lg p-3 mb-3" data-testid="selected-rounds">
+                    {f.round_ids.length === 0 ? <p className="text-xs text-zinc-600">None selected.</p> :
+                        f.round_ids.map((rid, i) => (<div key={rid} className="flex items-center gap-2 py-1">
+                            <span className="text-xs text-zinc-500 w-5">{i + 1}.</span><span className="text-sm flex-1">{nameOf(rid)}</span>
+                            <button onClick={() => move(i, -1)} className="p-1 text-zinc-500 hover:text-white"><CaretUp size={14} /></button>
+                            <button onClick={() => move(i, 1)} className="p-1 text-zinc-500 hover:text-white"><CaretDown size={14} /></button>
+                            <button onClick={() => toggle(rid)} className="p-1 text-zinc-500 hover:text-rose-400"><X size={14} /></button></div>))}
+                </div>
+                <span className="text-xs text-zinc-500 mb-1.5 block">Available published rounds (click to add):</span>
+                <div className="flex flex-wrap gap-2" data-testid="available-rounds">
+                    {avail.filter(r => !f.round_ids.includes(r.id)).map(r => (
+                        <button key={r.id} onClick={() => toggle(r.id)} data-testid={`avail-round-${r.id}`} className="px-3 py-1.5 bg-zinc-800 hover:bg-indigo-700 rounded text-xs">+ {r.name} ({r.question_count}q)</button>))}
+                    {avail.length === 0 && <p className="text-xs text-zinc-600">No published rounds yet — create & publish rounds in "Create Rounds".</p>}
+                </div>
+            </div>
+            <button onClick={save} data-testid="create-campaign-submit" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Save Campaign</button>
+        </Modal>
+    );
+}
+
+// ───────── Candidate List ─────────
+function CampaignPicker({ value, onChange, testid }) {
+    const [campaigns, setCampaigns] = useState([]);
+    useEffect(() => { ax.get('/campaigns').then(r => { setCampaigns(r.data.campaigns || []); if (!value && r.data.campaigns?.[0]) onChange(r.data.campaigns[0].id); }).catch(() => {}); }, []); // eslint-disable-line
+    return (<select className={inp + ' max-w-xs'} value={value} onChange={e => onChange(e.target.value)} data-testid={testid}>
+        <option value="">Select campaign…</option>{campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>);
+}
+
+function CandidatesTab() {
+    const [cid, setCid] = useState('');
+    const [list, setList] = useState([]);
+    const [add, setAdd] = useState(false);
+    const [bulk, setBulk] = useState(false);
+    const [cred, setCred] = useState(null);
+    const [method, setMethod] = useState('password');
+    const load = useCallback(async () => {
+        if (!cid) { setList([]); return; }
+        try { const [c, det] = await Promise.all([ax.get(`/campaigns/${cid}/candidates`), ax.get(`/campaigns/${cid}`)]); setList(c.data.candidates || []); setMethod(det.data.login_method); } catch (e) { err(e); }
+    }, [cid]);
+    useEffect(() => { load(); }, [load]);
+    const reissue = async (id) => { try { const r = await ax.post(`/candidates/${id}/reissue-password`); setCred(r.data.temp_password); } catch (e) { err(e); } };
+    return (
+        <div>
+            <div className="flex justify-between items-center mb-5 gap-3 flex-wrap">
+                <CampaignPicker value={cid} onChange={setCid} testid="cand-campaign-picker" />
+                {cid && <div className="flex gap-2"><button onClick={() => setBulk(true)} className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm">Bulk Upload</button>
+                    <button onClick={() => setAdd(true)} data-testid="add-candidate-btn" className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium flex items-center gap-1"><Plus size={14} /> Add Candidate</button></div>}
+            </div>
+            {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to manage its candidates.</div> :
+                list.length === 0 ? <div className="text-center py-16 text-zinc-600">No candidates assigned.</div> : (
+                <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="candidates-table">
+                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Phone</th><th className="pr-4">Attempts</th><th></th></tr></thead>
+                    <tbody>{list.map(c => (<tr key={c.id} className="border-b border-zinc-900" data-testid={`candidate-${c.id}`}>
+                        <td className="py-2.5 pr-4">{c.name}</td><td className="pr-4 text-zinc-400">{c.email}</td><td className="pr-4 text-zinc-400">{c.phone}</td><td className="pr-4">{c.attempt_count}</td>
+                        <td className="text-right">{method === 'password' && <button onClick={() => reissue(c.id)} className="text-xs text-indigo-400 flex items-center gap-1 ml-auto"><Key size={13} /> Reissue</button>}</td></tr>))}</tbody>
+                </table></div>)}
+            {add && <AddCandidate cid={cid} onClose={() => { setAdd(false); load(); }} onCred={setCred} />}
+            {bulk && <BulkCandidate cid={cid} onClose={() => { setBulk(false); load(); }} />}
+            {cred && <Modal title="Temporary Password" onClose={() => setCred(null)}><code className="block bg-zinc-900 border border-zinc-800 rounded px-4 py-3 text-indigo-300 text-lg" data-testid="temp-password">{cred}</code>
+                <button onClick={() => setCred(null)} className="w-full mt-4 py-2.5 bg-zinc-800 rounded">Done</button></Modal>}
+        </div>
+    );
+}
+
+function AddCandidate({ cid, onClose, onCred }) {
+    const [f, setF] = useState({ name: '', email: '', phone: '', job_role: '' });
+    const save = async () => { try { const r = await ax.post(`/campaigns/${cid}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); } };
+    return (<Modal title="Add Candidate" onClose={onClose}>
+        <Field label="Name *"><input className={inp} data-testid="cand-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+        <Field label="Email *"><input className={inp} data-testid="cand-email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
+        <Field label="Phone"><input className={inp} data-testid="cand-phone" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
+        <button onClick={save} data-testid="save-candidate" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Add Candidate</button></Modal>);
+}
+function BulkCandidate({ cid, onClose }) {
+    const [text, setText] = useState('');
+    const run = async () => {
+        const rows = text.split('\n').map(l => l.trim()).filter(Boolean).map(l => { const [name, email, phone] = l.split(',').map(x => (x || '').trim()); return { name, email, phone }; });
+        try { const r = await ax.post(`/campaigns/${cid}/candidates/bulk`, { candidates: rows }); toast.success(`Added ${r.data.created_count}, skipped ${r.data.skipped}`); onClose(); } catch (e) { err(e); }
+    };
+    return (<Modal title="Bulk Upload Candidates" onClose={onClose} wide><p className="text-xs text-zinc-500 mb-2">One per line: <code>Name, email@x.com, 9999999999</code></p>
+        <textarea className={inp + ' font-mono text-xs'} rows={8} value={text} onChange={e => setText(e.target.value)} data-testid="bulk-cand-text" />
+        <button onClick={run} className="w-full mt-4 py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium" data-testid="bulk-cand-submit">Upload</button></Modal>);
+}
+
+// ───────── Results ─────────
+function ResultsTab() {
+    const [cid, setCid] = useState('');
+    const [rows, setRows] = useState([]);
+    const [detail, setDetail] = useState(null);
+    const load = useCallback(async () => { if (!cid) { setRows([]); return; } try { const r = await ax.get(`/campaigns/${cid}/results`); setRows(r.data.results || []); } catch (e) { err(e); } }, [cid]);
+    useEffect(() => { load(); }, [load]);
+    const dl = (w) => window.open(`${API}/api/assess/admin/campaigns/${cid}/export/${w}.csv`, '_blank');
+    const openDetail = async (id) => { try { const r = await ax.get(`/attempts/${id}`); setDetail(r.data); } catch (e) { err(e); } };
+    return (
+        <div>
+            <div className="flex gap-3 mb-5 items-center flex-wrap">
+                <CampaignPicker value={cid} onChange={setCid} testid="results-campaign-picker" />
+                {cid && <div className="ml-auto flex gap-2">
+                    <button onClick={() => dl('results')} data-testid="export-results" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> Results CSV</button>
+                    <button onClick={() => dl('answers')} data-testid="export-answers" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> Answers CSV</button></div>}
+            </div>
+            {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to view results.</div> :
+                rows.length === 0 ? <div className="text-center py-16 text-zinc-600">No attempts yet.</div> : (
+                <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="results-table">
+                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-3">Candidate</th><th className="pr-3">Round</th><th className="pr-3">#</th><th className="pr-3">Status</th><th className="pr-3">Score</th><th className="pr-3">Shortlist</th><th></th></tr></thead>
+                    <tbody>{rows.map(r => (<tr key={r.id} className="border-b border-zinc-900" data-testid={`result-${r.id}`}>
+                        <td className="py-2.5 pr-3"><div>{r.candidate_name}</div><div className="text-xs text-zinc-500">{r.candidate_email}</div></td>
+                        <td className="pr-3">{r.round_name}</td><td className="pr-3">{r.attempt_number}</td><td className="pr-3 text-xs">{r.status}</td><td className="pr-3">{r.score}/{r.max_score}</td>
+                        <td className="pr-3">{r.shortlisted === null ? '—' : r.shortlisted ? <span className="text-emerald-400">Yes</span> : <span className="text-rose-400">No</span>}</td>
+                        <td className="text-right"><button onClick={() => openDetail(r.id)} className="text-xs text-indigo-400" data-testid={`view-attempt-${r.id}`}>Review</button></td></tr>))}</tbody>
+                </table></div>)}
+            {detail && <AttemptDetail a={detail} onClose={() => setDetail(null)} />}
+        </div>
+    );
+}
+function AttemptDetail({ a, onClose }) {
+    return (<Modal title={`${a.candidate_name} · ${a.round_name} · Attempt ${a.attempt_number}`} onClose={onClose} wide>
+        <div className="text-sm text-zinc-400 mb-4 grid grid-cols-2 gap-2"><span>Status: <b className="text-white">{a.status}</b></span><span>Score: <b className="text-white">{a.score}/{a.max_score} ({a.percentage}%)</b></span>
+            <span>Reason: {a.submission_reason}</span><span>Shortlisted: {a.shortlisted === null ? '—' : a.shortlisted ? 'Yes' : 'No'}</span></div>
+        {a.incidents?.length > 0 && <div className="mb-4 bg-amber-900/20 border border-amber-800 rounded p-3 text-xs text-amber-200"><b>Incidents:</b> {a.incidents.map((i, k) => `${i.event_type} (${i.duration_seconds}s→${i.outcome})`).join(', ')}</div>}
+        <div className="space-y-2" data-testid="attempt-questions">{a.questions.map(q => (<div key={q.q_id} className="bg-zinc-900 border border-zinc-800 rounded p-3 text-sm">
+            <div className="flex gap-2"><span className="text-zinc-500">{q.number}.</span><span>{q.text}</span><span className={`ml-auto text-xs font-semibold ${q.awarded ? 'text-emerald-400' : 'text-rose-400'}`}>{q.awarded}/1</span></div>
+            <div className="text-xs text-zinc-500 mt-1 ml-5">{q.type === 'mcq' ? <>Candidate: {q.candidate_selected_option_id || '—'} · Correct: {q.correct_option_id}</> : <>Candidate: "{q.candidate_text ?? '—'}" · Correct: "{q.correct_answer}"</>}</div></div>))}</div>
+    </Modal>);
 }

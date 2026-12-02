@@ -15,6 +15,12 @@ from . import common as C
 admin_router = APIRouter(prefix="/api/assess/admin", tags=["AssessmentAdmin"])
 
 
+def _slugify(name: str) -> str:
+    import re as _re
+    s = _re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    return s or "round"
+
+
 # ═══════════════════════════ models ═══════════════════════════
 class FormField(BaseModel):
     key: str
@@ -37,6 +43,7 @@ class CampaignIn(BaseModel):
     login_method: str = "password"   # password|phone|otp
     general_instructions: str = ""
     form_fields: List[FormField] = []
+    round_ids: List[str] = []
 
 
 class CategoryQuota(BaseModel):
@@ -57,10 +64,15 @@ class RoundIn(BaseModel):
     shortlist_threshold: int = 0
     shortlist_message: str = "Congratulations! You have been shortlisted."
     not_shortlisted_message: str = "Thank you for your participation."
+    thank_you_message: str = "Thank you for completing the assessment."
+    continue_label: str = "Continue to Next Round"
+    final_label: str = "Finish"
     has_next_round: bool = False
     next_round_id: Optional[str] = None
     activity_enforcement: bool = True
     inactivity_threshold_seconds: int = 5
+    form_fields: List[FormField] = []
+    slug: str = ""
 
 
 class QuestionOption(BaseModel):
@@ -70,7 +82,7 @@ class QuestionOption(BaseModel):
 
 
 class QuestionIn(BaseModel):
-    campaign_id: str
+    round_id: str
     text: str
     type: str = "mcq"                # mcq|short_text|long_text|numeric|exact_text
     category: str = "General"
@@ -113,6 +125,7 @@ def _campaign_out(c: Dict[str, Any]) -> Dict[str, Any]:
         "login_method": c.get("login_method", "password"),
         "general_instructions": c.get("general_instructions", ""),
         "form_fields": c.get("form_fields", []),
+        "round_ids": c.get("round_ids", []),
         "status": c.get("status", "draft"),
         "version": c.get("version", 1),
         "created_at": C.iso(c.get("created_at")),
@@ -135,6 +148,12 @@ def _round_out(r: Dict[str, Any]) -> Dict[str, Any]:
         "shortlist_threshold": r.get("shortlist_threshold", 0),
         "shortlist_message": r.get("shortlist_message", ""),
         "not_shortlisted_message": r.get("not_shortlisted_message", ""),
+        "thank_you_message": r.get("thank_you_message", ""),
+        "continue_label": r.get("continue_label", "Continue to Next Round"),
+        "final_label": r.get("final_label", "Finish"),
+        "form_fields": r.get("form_fields", []),
+        "slug": r.get("slug", ""),
+        "active": r.get("active", True),
         "has_next_round": r.get("has_next_round", False),
         "next_round_id": r.get("next_round_id"),
         "activity_enforcement": r.get("activity_enforcement", True),
@@ -147,7 +166,7 @@ def _round_out(r: Dict[str, Any]) -> Dict[str, Any]:
 def _question_out(q: Dict[str, Any], include_answer: bool = True) -> Dict[str, Any]:
     out = {
         "id": C.sid(q["_id"]),
-        "campaign_id": q.get("campaign_id"),
+        "round_id": q.get("round_id"),
         "logical_id": q.get("logical_id"),
         "version": q.get("version", 1),
         "text": q.get("text", ""),
@@ -174,6 +193,7 @@ async def create_campaign(body: CampaignIn, request: Request):
         "opens_at": C.parse_dt(body.opens_at), "closes_at": C.parse_dt(body.closes_at),
         "login_method": body.login_method, "general_instructions": body.general_instructions,
         "form_fields": [f.dict() for f in body.form_fields],
+        "round_ids": body.round_ids,
         "status": "draft", "version": 1,
         "created_at": C.now_utc(), "created_by": admin, "updated_at": C.now_utc(),
     }
@@ -192,7 +212,7 @@ async def list_campaigns(request: Request):
     for c in docs:
         o = _campaign_out(c)
         o["candidate_count"] = await db.at_candidates.count_documents({"campaign_id": C.sid(c["_id"])})
-        o["round_count"] = await db.at_rounds.count_documents({"campaign_id": C.sid(c["_id"]), "status": {"$ne": "archived"}})
+        o["round_count"] = len(c.get("round_ids") or [])
         out.append(o)
     return {"campaigns": out}
 
@@ -204,7 +224,12 @@ async def get_campaign(cid: str, request: Request):
     c = await db.at_campaigns.find_one({"_id": C.oid(cid)})
     if not c:
         raise HTTPException(404, "Campaign not found")
-    rounds = await db.at_rounds.find({"campaign_id": cid, "status": {"$ne": "archived"}}).sort("order", 1).to_list(1000)
+    rids = c.get("round_ids") or []
+    rounds = []
+    for rid in rids:
+        r = await db.at_rounds.find_one({"_id": C.oid(rid)})
+        if r:
+            rounds.append(r)
     out = _campaign_out(c)
     out["rounds"] = [_round_out(r) for r in rounds]
     return out
@@ -222,7 +247,7 @@ async def update_campaign(cid: str, body: CampaignIn, request: Request):
         "job_opening_id": body.job_opening_id,
         "opens_at": C.parse_dt(body.opens_at), "closes_at": C.parse_dt(body.closes_at),
         "login_method": body.login_method, "general_instructions": body.general_instructions,
-        "form_fields": [f.dict() for f in body.form_fields], "updated_at": C.now_utc(),
+        "form_fields": [f.dict() for f in body.form_fields], "round_ids": body.round_ids, "updated_at": C.now_utc(),
     }
     await db.at_campaigns.update_one({"_id": C.oid(cid)}, {"$set": upd})
     await C.audit("campaign.update", admin, campaign_id=cid)
@@ -241,10 +266,19 @@ async def set_campaign_status(cid: str, body: StatusIn, request: Request):
     if status not in ("draft", "published", "paused", "closed", "archived"):
         raise HTTPException(400, "Invalid status")
     if status == "published":
-        pub_rounds = await db.at_rounds.count_documents({"campaign_id": cid, "status": "published"})
-        if pub_rounds == 0:
-            raise HTTPException(400, "Publish at least one round before publishing the campaign")
-        await db.at_campaigns.update_one({"_id": C.oid(cid)}, {"$set": {"status": status, "updated_at": C.now_utc()}, "$inc": {"version": 1}})
+        rids = c.get("round_ids") or []
+        if not rids:
+            raise HTTPException(400, "Select at least one round before publishing the campaign")
+        pub = await db.at_rounds.count_documents({"_id": {"$in": [C.oid(r) for r in rids]}, "status": "published", "active": True})
+        if pub == 0:
+            raise HTTPException(400, "Selected rounds must be published and active")
+        # freeze the version of each selected round at publish time
+        snap = {}
+        for rid in rids:
+            rd = await db.at_rounds.find_one({"_id": C.oid(rid)}, {"version": 1})
+            if rd:
+                snap[rid] = rd.get("version", 1)
+        await db.at_campaigns.update_one({"_id": C.oid(cid)}, {"$set": {"status": status, "frozen_round_versions": snap, "updated_at": C.now_utc()}, "$inc": {"version": 1}})
     else:
         await db.at_campaigns.update_one({"_id": C.oid(cid)}, {"$set": {"status": status, "updated_at": C.now_utc()}})
     await C.audit("campaign.status", admin, campaign_id=cid, status=status)
@@ -266,22 +300,99 @@ def _validate_round(body: RoundIn):
         raise HTTPException(400, "Inactivity threshold must be at least 1 second")
 
 
-@admin_router.post("/campaigns/{cid}/rounds")
-async def create_round(cid: str, body: RoundIn, request: Request):
+@admin_router.post("/rounds")
+async def create_round(body: RoundIn, request: Request):
     admin = await C.require_admin(request)
     db = C.get_db()
-    if not await db.at_campaigns.find_one({"_id": C.oid(cid)}):
-        raise HTTPException(404, "Campaign not found")
     _validate_round(body)
     doc = body.dict()
     doc["category_quotas"] = [q.dict() for q in body.category_quotas]
-    doc.update({"campaign_id": cid, "status": "draft", "version": 1,
-                "created_at": C.now_utc(), "created_by": admin, "updated_at": C.now_utc()})
-    doc["inactivity_threshold_seconds"] = body.inactivity_threshold_seconds
+    doc["form_fields"] = [f.dict() for f in body.form_fields]
+    doc["slug"] = body.slug or _slugify(body.name)
+    doc.update({"campaign_id": None, "is_template": True, "active": True, "status": "draft",
+                "version": 1, "created_at": C.now_utc(), "created_by": admin, "updated_at": C.now_utc()})
     res = await db.at_rounds.insert_one(doc)
     doc["_id"] = res.inserted_id
     await C.audit("round.create", admin, round_id=C.sid(res.inserted_id))
     return _round_out(doc)
+
+
+@admin_router.get("/rounds")
+async def list_rounds(request: Request, include_archived: bool = Query(False)):
+    await C.require_admin(request)
+    db = C.get_db()
+    q = {} if include_archived else {"status": {"$ne": "archived"}}
+    docs = await db.at_rounds.find(q).sort("updated_at", -1).to_list(5000)
+    out = []
+    for r in docs:
+        o = _round_out(r)
+        rid = C.sid(r["_id"])
+        o["question_count"] = await db.at_questions.count_documents({"round_id": rid, "active": True})
+        o["usage_count"] = await db.at_campaigns.count_documents({"round_ids": rid})
+        out.append(o)
+    return {"rounds": out}
+
+
+@admin_router.get("/rounds-available")
+async def rounds_available(request: Request):
+    """Active, published round templates selectable when building a campaign."""
+    await C.require_admin(request)
+    db = C.get_db()
+    docs = await db.at_rounds.find({"active": True, "status": "published"}).sort("name", 1).to_list(5000)
+    out = []
+    for r in docs:
+        o = _round_out(r)
+        rid = C.sid(r["_id"])
+        o["question_count"] = await db.at_questions.count_documents({"round_id": rid, "active": True})
+        out.append(o)
+    return {"rounds": out}
+
+
+@admin_router.post("/rounds/{rid}/duplicate")
+async def duplicate_round(rid: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    r = await db.at_rounds.find_one({"_id": C.oid(rid)})
+    if not r:
+        raise HTTPException(404, "Round not found")
+    r.pop("_id", None)
+    r["name"] = (r.get("name") or "") + " (copy)"
+    r["slug"] = _slugify(r["name"])
+    r["status"] = "draft"
+    r["version"] = 1
+    r["active"] = True
+    r["created_at"] = r["updated_at"] = C.now_utc()
+    res = await db.at_rounds.insert_one(r)
+    new_rid = C.sid(res.inserted_id)
+    # copy the round's question bank into the new round (new logical IDs)
+    async for q in db.at_questions.find({"round_id": rid}):
+        q.pop("_id", None)
+        q["round_id"] = new_rid
+        q["logical_id"] = C.new_logical_id()
+        q["version"] = 1
+        q["created_at"] = q["updated_at"] = C.now_utc()
+        await db.at_questions.insert_one(q)
+    r["_id"] = res.inserted_id
+    await C.audit("round.duplicate", admin, round_id=new_rid, source=rid)
+    return _round_out(r)
+
+
+@admin_router.post("/rounds/{rid}/activate")
+async def activate_round(rid: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    await db.at_rounds.update_one({"_id": C.oid(rid)}, {"$set": {"active": True, "updated_at": C.now_utc()}})
+    await C.audit("round.activate", admin, round_id=rid)
+    return {"ok": True}
+
+
+@admin_router.post("/rounds/{rid}/deactivate")
+async def deactivate_round(rid: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    await db.at_rounds.update_one({"_id": C.oid(rid)}, {"$set": {"active": False, "updated_at": C.now_utc()}})
+    await C.audit("round.deactivate", admin, round_id=rid)
+    return {"ok": True}
 
 
 @admin_router.get("/rounds/{rid}")
@@ -310,6 +421,11 @@ async def update_round(rid: str, body: RoundIn, request: Request):
             raise HTTPException(400, "Next-round selection creates a circular chain")
     upd = body.dict()
     upd["category_quotas"] = [q.dict() for q in body.category_quotas]
+    upd["form_fields"] = [f.dict() for f in body.form_fields]
+    if not body.slug:
+        upd.pop("slug", None)
+    else:
+        upd["slug"] = _slugify(body.slug)
     upd["updated_at"] = C.now_utc()
     await db.at_rounds.update_one({"_id": C.oid(rid)}, {"$set": upd})
     await C.audit("round.update", admin, round_id=rid)
@@ -376,7 +492,7 @@ async def create_question(body: QuestionIn, request: Request):
     db = C.get_db()
     _validate_question(body)
     doc = {
-        "campaign_id": body.campaign_id, "logical_id": C.new_logical_id(), "version": 1,
+        "round_id": body.round_id, "logical_id": C.new_logical_id(), "version": 1,
         "text": body.text, "type": body.type, "category": body.category or "General",
         "image_url": body.image_url, "options": [o.dict() for o in body.options],
         "correct_option_id": body.correct_option_id, "correct_answer": body.correct_answer,
@@ -390,11 +506,11 @@ async def create_question(body: QuestionIn, request: Request):
 
 
 @admin_router.get("/questions")
-async def list_questions(request: Request, campaign_id: str = Query(...),
+async def list_questions(request: Request, round_id: str = Query(...),
                          category: str = Query(""), include_inactive: bool = Query(False)):
     await C.require_admin(request)
     db = C.get_db()
-    q: Dict[str, Any] = {"campaign_id": campaign_id}
+    q: Dict[str, Any] = {"round_id": round_id}
     if category:
         q["category"] = category
     if not include_inactive:
@@ -403,14 +519,14 @@ async def list_questions(request: Request, campaign_id: str = Query(...),
     return {"questions": [_question_out(d) for d in docs]}
 
 
-@admin_router.get("/campaigns/{cid}/categories")
-async def list_categories(cid: str, request: Request):
+@admin_router.get("/rounds/{rid}/categories")
+async def round_categories(rid: str, request: Request):
     await C.require_admin(request)
     db = C.get_db()
-    cats = await db.at_questions.distinct("category", {"campaign_id": cid, "active": True})
+    cats = await db.at_questions.distinct("category", {"round_id": rid, "active": True})
     out = []
     for cat in sorted(c for c in cats if c):
-        n = await db.at_questions.count_documents({"campaign_id": cid, "category": cat, "active": True})
+        n = await db.at_questions.count_documents({"round_id": rid, "category": cat, "active": True})
         out.append({"category": cat, "count": n})
     return {"categories": out}
 
@@ -467,17 +583,17 @@ async def bulk_import_questions(request: Request):
     admin = await C.require_admin(request)
     db = C.get_db()
     payload = await request.json()
-    campaign_id = payload.get("campaign_id")
+    round_id = payload.get("round_id")
     rows = payload.get("questions", [])
-    if not campaign_id:
-        raise HTTPException(400, "campaign_id is required")
+    if not round_id:
+        raise HTTPException(400, "round_id is required")
     created, errors = 0, []
     for i, row in enumerate(rows):
         try:
-            body = QuestionIn(campaign_id=campaign_id, **row)
+            body = QuestionIn(round_id=round_id, **row)
             _validate_question(body)
             doc = {
-                "campaign_id": campaign_id, "logical_id": C.new_logical_id(), "version": 1,
+                "round_id": round_id, "logical_id": C.new_logical_id(), "version": 1,
                 "text": body.text, "type": body.type, "category": body.category or "General",
                 "image_url": body.image_url, "options": [o.dict() for o in body.options],
                 "correct_option_id": body.correct_option_id, "correct_answer": body.correct_answer,

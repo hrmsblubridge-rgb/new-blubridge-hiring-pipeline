@@ -224,7 +224,7 @@ async def allocate_questions(round_doc: Dict[str, Any], campaign_id: str,
     max_q = int(round_doc.get("max_questions") or 0)
 
     async def _pool(category: Optional[str]) -> List[Dict[str, Any]]:
-        q = {"campaign_id": campaign_id, "active": True}
+        q = {"round_id": sid(round_doc["_id"]), "active": True}
         if category:
             q["category"] = category
         docs = await _db.at_questions.find(q).to_list(length=100000)
@@ -445,8 +445,10 @@ async def ensure_assess_indexes():
         return
     try:
         await _db.at_questions.create_index([("campaign_id", 1), ("category", 1), ("active", 1)])
+        await _db.at_questions.create_index([("round_id", 1), ("category", 1), ("active", 1)])
         await _db.at_questions.create_index([("logical_id", 1), ("version", -1)])
         await _db.at_rounds.create_index([("campaign_id", 1), ("order", 1)])
+        await _db.at_rounds.create_index([("active", 1), ("status", 1)])
         await _db.at_candidates.create_index([("campaign_id", 1), ("email", 1)], unique=True)
         await _db.at_candidates.create_index([("campaign_id", 1), ("phone", 1)])
         await _db.at_attempts.create_index(
