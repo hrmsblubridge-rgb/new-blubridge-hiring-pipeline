@@ -1,0 +1,34 @@
+{
+  "summary": "Re-test of the iteration_71 fixes, frontend Playwright on the public URL, dev DB hiring_ai_testing. Results: FIX 1 PASS, FIX 2 FAIL, FIX 3 PASS, FIX 4 FAIL, REGRESSION PASS. FIX 1 (campaign picker reset): the Candidate List picker shows 'Loading…' and is disabled while it fetches. I picked the non-first campaign (TEST_CampA) and it stayed selected for 6s. The candidate I added was saved to TEST_CampA and appears in its list. The Results picker also stayed on CampA for 5s. FIX 3 (final round): after passing the last round the page shows the round's thank_you_message ('TEST_THANKS_FINAL all done') and a 'Finish' button (back-to-dashboard). There is no continue-next-round button. REGRESSION (2-round campaign): candidate login, required Full Name form, round 1 scored 2/2 with Continue to Next Round, round 2 instructions, round 2 scored 1/1, Finish. The dashboard numbers the rounds 'Round 1'/'Round 2' (the order fix works). FIX 2 FAIL: the New Campaign modal still shows 'No published rounds yet — create & publish rounds…' for about 1.4s while /rounds-available loads. CampaignModal has no loading state. FIX 4 FAIL: the injected .assess-dark CSS does not apply. Every input, textarea and select still computes to color rgb(26,35,50) on bg rgb(24,24,27), so typed text is invisible.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "AssessmentsHub CampaignModal (Available published rounds)", "issue": "FIX 2 NOT APPLIED. Line 135 renders the 'No published rounds yet' empty text whenever avail.length===0. There is no loading flag, so the text flashes for about 1.4s (I sampled it every 150ms) before the rounds appear. Add a loadingAvail state: show 'Loading rounds…' while true, and the empty text only after the fetch finishes. (The CampaignPicker 'Loading…' part of FIX 2 does work.)", "selector": "[data-testid=available-rounds]", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Online Assessments admin: New Campaign modal, Round editor (Settings etc.), Add Candidate modal, cand/results campaign pickers", "issues": [
+        "FIX 4 NOT EFFECTIVE (CRITICAL). Computed color is rgb(26,35,50) and bg is rgb(24,24,27) for campaign-name-input, the textarea, campaign-login-select, cand-name, cand-email, cand-campaign-picker, round-name, round-duration, round-maxq and round-threshold. Typed values are invisible (screenshots confirm). RCA: index.css line 44 has '.app-shell .text-white { color:#1a2332 !important }' with specificity (0,2,0). The new inline rule '.assess-dark input{color:#fff !important}' has specificity (0,1,1). Both are !important, so the app-shell rule wins. The '[data-testid=round-editor] input' rule (0,1,1) loses for the same reason. Fix: raise the specificity, e.g. '.app-shell .assess-dark input, .app-shell .assess-dark textarea, .app-shell .assess-dark select, .app-shell [data-testid=round-editor] input …' (0,2,1). Or drop 'text-white' from the inp/inpCls classes. Simpler and more consistent: make the inputs light (bg #fffdf7, text #1a2332), because app-shell has already turned the whole hub light (page bg #efede5). The forced dark inputs look out of place.",
+        "Save Campaign / Add Candidate / Save (indigo) buttons: text computes to rgb(26,35,50) on rgb(67,56,202). Dark navy on indigo has low contrast (same app-shell .text-white override).",
+        "temp-password code: rgb(165,180,252) on rgb(255,253,247). Very low contrast (still not fixed)."
+      ]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/at_stage1_fix_setup.py"],
+  "action_items": [
+    "FIX 4: the assess-dark CSS loses to '.app-shell .text-white{color:#1a2332 !important}' (higher specificity). Prefix the selectors with .app-shell, or remove text-white from inp/inpCls, or switch the inputs to the light theme. Then recheck the computed color of campaign-name-input, round-name and cand-name.",
+    "FIX 2: add a loading state to CampaignModal's /rounds-available fetch. Show the empty text only once loading is false.",
+    "Fix the low-contrast indigo button text and the temp-password code color."
+  ],
+  "critical_code_review_comments": [
+    "AssessmentsHub.js line 26: inline <style> selectors have lower specificity than the global app-shell overrides in index.css, so the !important rules are ignored.",
+    "AssessmentsHub.js line 104/135: no loading or error state for /rounds-available. The catch silently swallows errors, which also shows the empty text.",
+    "CampaignPicker: the didDefault object kept in useState plus the functional onChange(cur => cur || first) resolves the stale-closure reset. Verified."
+  ],
+  "updated_files": ["/app/backend/tests/at_stage1_fix_setup.py (new fixture script, test-only)"],
+  "success_rate": {"backend": "not tested (frontend only)", "frontend": "3/5 checks pass (FIX1, FIX3, regression); FIX2 and FIX4 fail"},
+  "seed_data_creation": "Created TEST_R1_/TEST_R2_ rounds, TEST_CampA_/TEST_CampB_ campaigns and 2 TEST candidates (at_* only). All deleted by id afterwards. The demo campaign and hiring collections were not touched.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Fixture script: python3 /app/backend/tests/at_stage1_fix_setup.py creates 2 rounds and 2 campaigns, and writes the ids to /tmp/at72.json. Delete them by id afterwards. To check contrast, use getComputedStyle(color) on [data-testid=campaign-name-input] and [data-testid=round-name]: expect a light color on a dark bg, or a dark color on a light bg. For FIX 2, sample [data-testid=available-rounds] text every 150ms after clicking 'New Campaign'. The candidate flow testids are start-round-{rid}, form-full_name, submit-form, begin-test, option-a, text-answer, submit-test-btn, confirm-submit-yes, result-screen, continue-next-round, back-to-dashboard."
+}

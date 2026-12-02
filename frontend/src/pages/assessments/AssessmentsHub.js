@@ -23,7 +23,7 @@ export default function AssessmentsHub() {
     const [tab, setTab] = useState('campaigns');
     return (
         <div className="min-h-screen bg-[#0a0a0a] text-white assess-dark" data-testid="assessments-hub">
-            <style>{`.assess-dark input,.assess-dark textarea,.assess-dark select,[data-testid="round-editor"] input,[data-testid="round-editor"] textarea,[data-testid="round-editor"] select{color:#fff !important;background:#18181b !important}.assess-dark input::placeholder,.assess-dark textarea::placeholder,[data-testid="round-editor"] input::placeholder{color:#71717a !important}.assess-dark option,[data-testid="round-editor"] option{color:#fff;background:#18181b}`}</style>
+            <style>{`.app-shell .assess-dark input,.app-shell .assess-dark textarea,.app-shell .assess-dark select{background:#fffdf7 !important;color:#1a2332 !important;border:1px solid #d6d4c8 !important}.app-shell .assess-dark input::placeholder,.app-shell .assess-dark textarea::placeholder{color:#9a968a !important}.app-shell .assess-dark option{color:#1a2332;background:#fffdf7}`}</style>
             <header className="border-b border-zinc-800 px-8 py-5 flex items-center gap-4">
                 <button onClick={() => navigate('/home')} data-testid="back-btn" className="p-2 hover:bg-zinc-800 rounded"><ArrowLeft size={20} /></button>
                 <div><h1 className="text-xl font-semibold tracking-tight">Online Assessments</h1>
@@ -100,8 +100,9 @@ function CampaignsTab() {
 function CampaignModal({ campaign, onClose }) {
     const [f, setF] = useState({ ...campaign, round_ids: campaign.round_ids || [] });
     const [avail, setAvail] = useState([]);
+    const [loadingAvail, setLoadingAvail] = useState(true);
     const up = (k, v) => setF({ ...f, [k]: v });
-    useEffect(() => { ax.get('/rounds-available').then(r => setAvail(r.data.rounds || [])).catch(() => {}); }, []);
+    useEffect(() => { ax.get('/rounds-available').then(r => setAvail(r.data.rounds || [])).catch(() => {}).finally(() => setLoadingAvail(false)); }, []);
     const toggle = (rid) => up('round_ids', f.round_ids.includes(rid) ? f.round_ids.filter(x => x !== rid) : [...f.round_ids, rid]);
     const move = (i, d) => { const a = [...f.round_ids]; const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; up('round_ids', a); };
     const save = async () => {
@@ -132,7 +133,8 @@ function CampaignModal({ campaign, onClose }) {
                 <div className="flex flex-wrap gap-2" data-testid="available-rounds">
                     {avail.filter(r => !f.round_ids.includes(r.id)).map(r => (
                         <button key={r.id} onClick={() => toggle(r.id)} data-testid={`avail-round-${r.id}`} className="px-3 py-1.5 bg-zinc-800 hover:bg-indigo-700 rounded text-xs">+ {r.name} ({r.question_count}q)</button>))}
-                    {avail.length === 0 && <p className="text-xs text-zinc-600">No published rounds yet — create & publish rounds in "Create Rounds".</p>}
+                    {avail.length === 0 && !loadingAvail && <p className="text-xs text-zinc-600">No published rounds yet — create & publish rounds in "Create Rounds".</p>}
+                    {loadingAvail && <p className="text-xs text-zinc-500">Loading rounds…</p>}
                 </div>
             </div>
             <button onClick={save} data-testid="create-campaign-submit" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Save Campaign</button>
