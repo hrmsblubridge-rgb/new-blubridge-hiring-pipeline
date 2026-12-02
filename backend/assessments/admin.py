@@ -1087,22 +1087,27 @@ async def export_answers(cid: str, request: Request):
     await C.require_admin(request)
     db = C.get_db()
     attempts = await db.at_attempts.find({"campaign_id": cid}).sort("started_at", -1).to_list(100000)
-    cand_cache = {}
+    cand_cache, round_cache = {}, {}
     rows = []
     for a in attempts:
         cid_ = a.get("candidate_id")
+        rid_ = a.get("round_id")
         if cid_ not in cand_cache:
             cand_cache[cid_] = await db.at_candidates.find_one({"_id": C.oid(cid_)}) if cid_ else None
+        if rid_ not in round_cache:
+            round_cache[rid_] = await db.at_rounds.find_one({"_id": C.oid(rid_)}) if rid_ else None
         c = cand_cache[cid_] or {}
+        rnd = round_cache[rid_] or {}
         answers = a.get("answers", {}) or {}
         for q in a.get("questions", []):
             rev = C.question_for_admin_review(q, answers.get(q["q_id"]))
             given = rev["candidate_selected_option_id"] if q["type"] == "mcq" else rev["candidate_text"]
             correct = q.get("_correct_option_id") if q["type"] == "mcq" else q.get("_correct_answer")
-            rows.append([c.get("email", ""), a.get("attempt_number"), q["display_order"],
+            rows.append([c.get("email", ""), rnd.get("name", ""), a.get("participation_number", 1),
+                         a.get("attempt_number"), q["display_order"],
                          q.get("category", ""), q.get("text", ""), q.get("type"),
                          given, correct, rev["awarded"]])
-    headers = ["Email", "Attempt", "Q#", "Category", "Question", "Type",
+    headers = ["Email", "Round", "Participation #", "Attempt", "Q#", "Category", "Question", "Type",
                "Candidate Answer", "Correct Answer", "Marks"]
     return _csv_response(headers, rows, f"answers_{cid}.csv")
 

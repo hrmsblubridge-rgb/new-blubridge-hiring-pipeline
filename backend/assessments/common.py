@@ -571,7 +571,7 @@ async def participation_for_attempt(campaign_id: str, candidate_id: str, round_i
     a = await _db.at_attempts.find_one(
         {"campaign_id": campaign_id, "candidate_id": candidate_id, "round_id": round_id,
          "participation_id": {"$ne": None}},
-        sort=[("attempt_number", -1)],
+        sort=[("_id", -1)],  # attempt_number restarts per participation
     )
     if a and a.get("participation_id"):
         p = await _db.at_participations.find_one({"_id": oid(a["participation_id"])})

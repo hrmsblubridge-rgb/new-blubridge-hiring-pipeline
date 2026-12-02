@@ -273,20 +273,34 @@ async def candidate_rounds(request: Request):
     form_ok = _form_ok(form_fields, form)
     rounds = await _published_rounds(db, cid)
     part = await C.latest_participation(cid, candid)
-    pid = C.sid(part["_id"]) if part else None
-    eff_date = (part or {}).get("test_date") or cand.get("test_date")
+    # A pending participation-level authorization lets the candidate begin a
+    # brand-new participation (same or different campaign). When the current
+    # participation is finished (or none exists), present rounds fresh.
+    pending_authz = await db.at_authorizations.find_one(
+        {"campaign_id": cid, "candidate_id": candid,
+         "type": {"$in": ["repeat_same_campaign", "different_campaign"]}, "consumed": False})
+    fresh_participation = bool(pending_authz) and (not part or part.get("status") == "completed")
+    if fresh_participation:
+        pid = None  # ignore the completed participation's attempts -> rounds reset
+        eff_date = pending_authz.get("test_date") or cand.get("test_date")
+    else:
+        pid = C.sid(part["_id"]) if part else None
+        eff_date = (part or {}).get("test_date") or cand.get("test_date")
     today = C.ist_today_str()
     date_ok = bool(eff_date) and today == eff_date
     out = []
     prev_ok = True  # first round gated only by form
     for idx, r in enumerate(rounds):
         rid = C.sid(r["_id"])
-        # scope attempts to the current participation (so a fresh authorized
-        # participation shows rounds as available again)
-        q = {"campaign_id": cid, "round_id": rid, "candidate_id": candid}
-        if pid:
-            q["participation_id"] = pid
-        attempts = await db.at_attempts.find(q).sort("attempt_number", -1).to_list(100)
+        # scope attempts to the current participation; a fresh authorized
+        # participation shows no prior attempts (rounds reset to available)
+        if fresh_participation:
+            attempts = []
+        else:
+            q = {"campaign_id": cid, "round_id": rid, "candidate_id": candid}
+            if pid:
+                q["participation_id"] = pid
+            attempts = await db.at_attempts.find(q).sort("attempt_number", -1).to_list(100)
         latest = await C.maybe_expire(attempts[0]) if attempts else None
         retake = await db.at_retakes.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
         shortlisted = None
@@ -706,8 +720,9 @@ async def round_result(rid: str, request: Request):
     db, cand, camp = await _load_ctx(request)
     cid = C.sid(camp["_id"])
     candid = C.sid(cand["_id"])
+    # attempt_number restarts per participation -> tie-break on _id (newest attempt)
     a = await db.at_attempts.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid},
-                                      sort=[("attempt_number", -1)])
+                                      sort=[("_id", -1)])
     if not a:
         raise HTTPException(404, "No attempt found")
     a = await C.maybe_expire(a)

@@ -1,0 +1,56 @@
+{
+  "summary": "Frontend E2E test of Assessment Phase 2 Stages 2/3/4 on the public URL, dev DB hiring_ai_testing. PASS: admin login and the 4 tabs. Candidate List: Test Date input saves (toast 'Test date saved'), Participations and Attempts counts show. Authorize modal: 3 types, round select shown for round_retake, an empty reason is blocked with 'A reason is required', and repeat_same_campaign with a reason is recorded (toast, saved in at_authorizations). Results: Consolidated/Review Queue toggle; consolidated table has dynamic UI_Aptitude_/UI_Typing_ columns, Outcome, search, outcome filter and 3 exports (all return 200 with correct XLSX/CSV content). Details shows the per-round breakdown, Review latest and the authorization note. Review Queue shows its empty state. Round Preview: sample, Reshuffle, Secure Link. /assessment/preview/<token> shows a read-only banner and questions with no timer and no inputs; a tampered token gives 'Invalid preview link'. Bulk modal: file and JSON modes. A CSV upload correctly reported 1 duplicate, a missing-text row and a bad correct_option row, and created 0 questions. q-image upload returns 200 and the image renders (naturalWidth 16). Candidate: login, banner 'Assigned test date 2026-12-02 (IST). You can take your rounds today.', R1 Available and R2 Locked. Begin Test is disabled until Run check is clicked and all 5 checks pass. Confirm dialog showed 2 answered / 0 unanswered, result 2/2 qualified. R2 then became Available; typing OK gave 1/1, 'All done - thank you!' and a Finish button. Hiring-site regression: /home, /dashboard and /candidate-journey load with no page errors. FOUND 4 bugs: (1) CRITICAL UX dead end: after a repeat_same_campaign authorization the candidate dashboard still shows both rounds 'Completed' with no Start button, so participation #2 cannot be started from the UI. (2) FIXED: the result screen showed the wrong participation's score. (3) FIXED: Secure Link crashed with an unhandled clipboard rejection. (4) FIXED: the outcome filter layout was full width.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/assess/candidate/rounds (candidate.py ~L275-307)", "issue": "Round states are scoped to the latest EXISTING participation and ignore a pending, unconsumed repeat_same_campaign or different_campaign authorization. After an admin authorizes another full participation, Round 1 stays 'completed' and the UI shows no Start button. The backend start endpoint does work: POST /candidate/rounds/{R1}/start created participation #2. The candidate just has no way to call it from the UI.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "GET /api/assess/candidate/rounds/{rid}/result", "issue": "FIXED BY TESTER. It sorted by attempt_number desc, but attempt_number restarts at 1 for each participation. In participation #2 it returned participation #1's attempt: the candidate saw 2/2 while the true score was 1/2. Changed the sort to _id desc. Verified: the API now returns 1/2."},
+      {"endpoint": "common.participation_for_attempt", "issue": "FIXED BY TESTER. Same attempt_number tie. A round_retake in participation #2 could bind to participation #1. Changed the sort to _id desc."},
+      {"endpoint": "GET /campaigns/{cid}/results-consolidated, exports", "issue": "Slow: about 1.6–1.8s per call even with 2 rows, and search/filter refetch every time. Consider profiling _consolidated_rows (likely N+1)."},
+      {"endpoint": "GET /campaigns/{cid}/export/answers.csv", "issue": "No Round, Candidate Name or Participation # columns. Rows from different rounds or participations, e.g. Q#1 / Attempt 1 for both rounds, cannot be told apart."},
+      {"endpoint": "POST /questions/upload-image-file", "issue": "The image is saved immediately, even if the question modal is then cancelled. Abandoned uploads leave orphan at_images docs."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "RoundPreview Secure Link (RoundsManager.js)", "issue": "FIXED BY TESTER. navigator.clipboard.writeText rejection was unhandled. In dev this showed the 'Uncaught runtime errors' overlay, which blocked all clicks, and the toast falsely said 'copied'. The rejection is now caught, with a fallback toast. Same fix applied to the campaign copyLink in AssessmentsHub.js.", "selector": "[data-testid=copy-preview-link]", "priority": "MEDIUM"},
+      {"component": "Consolidated outcome filter", "issue": "FIXED BY TESTER. inp + ' w-44' let w-full win, so the select spanned the full row and pushed the exports to a new line. Now 176px wide.", "selector": "[data-testid=results-outcome-filter]", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Authorize repeat_same_campaign -> candidate re-run", "issue": "The candidate dashboard has no way to start the authorized participation. See the backend critical issue.", "affected_selectors": ["[data-testid^=start-round-]", "[data-testid^=round-state-]"]},
+      {"flow": "Bulk CSV upload toast", "issue": "The toast says '3 error(s)' while the panel says 'Duplicates skipped: 1'. The duplicate is counted in both."}
+    ],
+    "design_issues": [
+      {"screen": "Bulk Import result", "issues": ["Row errors use text-rose-300 on a cream background, which is low contrast and hard to read."]},
+      {"screen": "Candidate List / Authorize / Add Candidate", "issues": ["Native browser date pickers (input type=date) are used instead of the shadcn Calendar."]},
+      {"screen": "Candidate List test-date input", "issues": ["It saves on every onChange. Typing a date by keyboard fires several saves, one per segment."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_assessments_stage234.py (41 pass)", "/app/backend/tests/test_assessments_stage1.py (17 pass)"],
+  "action_items": [
+    "HIGH: make an unconsumed repeat_same_campaign or different_campaign authorization surface in /candidate/rounds. For example, when the latest participation is completed and a pending authz exists, return Round 1 as 'available' (or a new 'new_participation_available' state) and the others as 'locked', so the candidate can start participation #2 from the dashboard.",
+    "Review the remaining attempt_number-only sorts. They are participation-scoped now, but use _id or started_at as a tie-breaker everywhere.",
+    "Add Round, Name and Participation # columns to answers.csv.",
+    "Debounce results-search and profile results-consolidated latency.",
+    "Improve the contrast of the bulk-import error text. Optionally switch to the shadcn Calendar."
+  ],
+  "critical_code_review_comments": [
+    "candidate.py round_result: the unscoped find_one with sort by attempt_number was wrong across participations (fixed).",
+    "Consolidated: there is no request cancellation or debounce on search, so out-of-order responses can show stale rows.",
+    "CandidatesTab test-date input is uncontrolled (defaultValue) and only shows the value from the last load. It saves on every change event with no blur or confirm.",
+    "AssessmentsHub.js and RoundsManager.js still carry dark-theme classes (bg-[#18181b], text-white) that are overridden by the global light CSS. This is dead styling."
+  ],
+  "updated_files": [
+    "/app/backend/assessments/candidate.py (round_result sort _id desc)",
+    "/app/backend/assessments/common.py (participation_for_attempt sort _id desc)",
+    "/app/frontend/src/pages/assessments/RoundsManager.js (clipboard catch in makeLink)",
+    "/app/frontend/src/pages/assessments/AssessmentsHub.js (copyLink clipboard catch; outcome filter width)"
+  ],
+  "success_rate": {"backend": "not in scope (existing suites rerun: 41/41 and 17/17 pass after fixes)", "frontend": "~90% (11/12 requested flows pass; the authorized re-participation flow is blocked in the UI)"},
+  "seed_data_creation": "Used the main agent's UI_Campaign_1796222067 and candidate 6b102c7c0cc62e0d842f603c. Created: 1 repeat_same_campaign authorization (reason 'TEST_ UI test repeat participation', now consumed) and participation #2 (R1 1/2 submitted, R2 not attempted, outcome in_progress). Participation #2 was started via a direct API start because of the dead-end bug. The test date was briefly changed to 2026-12-03 and restored to 2026-12-02. 1 test image was uploaded and then deleted by id from at_images. The CSV bulk upload created 0 questions. The demo campaign was not touched.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Backend 'tests' are scripts: run with `set -a; . backend/.env; set +a; export REACT_APP_BACKEND_URL=...; python tests/test_assessments_stage234.py` (pytest crashes on their sys.exit). The UI candidate now has participation #2 in progress (R2 available). Retest: after the fix for pending authorization, authorize again, then check that the dashboard shows Start on R1 and that the result screen shows that participation's score.",
+  "rca of the issue": "Wrong result score: attempt_number is per participation (1 for both). find_one(sort attempt_number desc) breaks the tie by natural order, so it returned participation #1's attempt. Reproduced: P2 answers a, b gave a candidate screen of 2/2 while admin showed 1/2. Fixed with sort _id desc. Re-participation dead end: /candidate/rounds computes state only from the latest at_participations doc. The new participation is created lazily in start_round, but the UI only renders Start for available, needs_form or retake states, so a pending authz is never reachable. Reproduced: after authorizing, both rounds stay Completed with no button. A direct POST to start works."
+}

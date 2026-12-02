@@ -62,7 +62,7 @@ function CampaignsTab() {
     }, []);
     useEffect(() => { load(); }, [load]);
     const setStatus = async (id, status) => { try { await ax.post(`/campaigns/${id}/status`, { status }); toast.success(status); load(); } catch (e) { err(e); } };
-    const copyLink = (id) => { navigator.clipboard.writeText(`${window.location.origin}/assessment/${id}`); toast.success('Candidate link copied'); };
+    const copyLink = (id) => { const url = `${window.location.origin}/assessment/${id}`; navigator.clipboard.writeText(url).then(() => toast.success('Candidate link copied')).catch(() => toast.message(url)); };
     const STAT = [['campaigns', 'Campaigns'], ['candidates', 'Candidates'], ['completed_attempts', 'Completed'], ['incidents', 'Incidents']];
     return (
         <div>
@@ -194,7 +194,7 @@ function CandidatesTab() {
                     <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Test Date (IST)</th><th className="pr-4">Participations</th><th className="pr-4">Attempts</th><th></th></tr></thead>
                     <tbody>{list.map(c => (<tr key={c.id} className="border-b border-zinc-900" data-testid={`candidate-${c.id}`}>
                         <td className="py-2.5 pr-4">{c.name}</td><td className="pr-4 text-zinc-400">{c.email}</td>
-                        <td className="pr-4"><input type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onChange={e => setDate(c.id, e.target.value)} className={inp + ' !py-1 !px-2 w-40'} /></td>
+                        <td className="pr-4"><input type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onBlur={e => { if (e.target.value && e.target.value !== (c.test_date || '')) setDate(c.id, e.target.value); }} className={inp + ' !py-1 !px-2 w-40'} /></td>
                         <td className="pr-4">{c.participation_count ?? 0}</td><td className="pr-4">{c.attempt_count}</td>
                         <td className="text-right whitespace-nowrap">
                             <button onClick={() => setAuthz(c)} data-testid={`authorize-${c.id}`} className="text-xs text-amber-400 inline-flex items-center gap-1 mr-3"><ShieldCheck size={13} /> Authorize</button>
@@ -283,10 +283,11 @@ function ResultsTab() {
 
 function Consolidated({ cid }) {
     const [data, setData] = useState({ rounds: [], rows: [], total: 0 });
-    const [q, setQ] = useState(''); const [outcome, setOutcome] = useState('');
+    const [qInput, setQInput] = useState(''); const [q, setQ] = useState(''); const [outcome, setOutcome] = useState('');
     const [sortBy, setSortBy] = useState('candidate_name'); const [sortDir, setSortDir] = useState('asc');
     const [page, setPage] = useState(1); const pageSize = 25;
     const [detail, setDetail] = useState(null);
+    useEffect(() => { const t = setTimeout(() => { setPage(1); setQ(qInput); }, 350); return () => clearTimeout(t); }, [qInput]);
     const load = useCallback(async () => {
         try { const r = await ax.get(`/campaigns/${cid}/results-consolidated`, { params: { q, outcome, sort_by: sortBy, sort_dir: sortDir, page, page_size: pageSize } }); setData(r.data); } catch (e) { err(e); }
     }, [cid, q, outcome, sortBy, sortDir, page]);
@@ -297,8 +298,8 @@ function Consolidated({ cid }) {
     return (
         <div>
             <div className="flex gap-2 mb-4 flex-wrap items-center">
-                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp + ' pl-8 w-56'} placeholder="Search name / email" value={q} data-testid="results-search" onChange={e => { setPage(1); setQ(e.target.value); }} /></div>
-                <select className={inp + ' w-44'} value={outcome} data-testid="results-outcome-filter" onChange={e => { setPage(1); setOutcome(e.target.value); }}>
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp + ' pl-8 w-56'} placeholder="Search name / email" value={qInput} data-testid="results-search" onChange={e => setQInput(e.target.value)} /></div>
+                <select className={inp.replace('w-full', 'w-44')} value={outcome} data-testid="results-outcome-filter" onChange={e => { setPage(1); setOutcome(e.target.value); }}>
                     <option value="">All outcomes</option><option value="shortlisted">Shortlisted</option><option value="completed">Completed</option><option value="rejected">Rejected</option><option value="in_progress">In progress</option></select>
                 <div className="ml-auto flex gap-2">
                     <button onClick={() => dl('consolidated.xlsx')} data-testid="export-xlsx" className="flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-600 rounded text-sm"><DownloadSimple size={15} /> Consolidated XLSX</button>

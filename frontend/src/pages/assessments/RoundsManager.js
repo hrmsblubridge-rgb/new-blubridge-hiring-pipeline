@@ -315,7 +315,7 @@ function RoundPreview({ rid, f }) {
     const [link, setLink] = useState('');
     const load = useCallback(() => { ax.get(`/rounds/${rid}/preview`).then(r => setData(r.data)).catch(() => {}); }, [rid]);
     useEffect(() => { load(); }, [load]);
-    const makeLink = async () => { try { const r = await ax.post(`/rounds/${rid}/preview-link`); setLink(r.data.url); navigator.clipboard?.writeText(r.data.url); toast.success('Secure preview link copied'); } catch (e) { err(e); } };
+    const makeLink = async () => { try { const r = await ax.post(`/rounds/${rid}/preview-link`); setLink(r.data.url); try { await navigator.clipboard?.writeText(r.data.url); toast.success('Secure preview link copied'); } catch { toast.success('Secure preview link generated — copy it below'); } } catch (e) { err(e); } };
     const qs = data?.questions || [];
     return (
         <div data-testid="round-preview">
