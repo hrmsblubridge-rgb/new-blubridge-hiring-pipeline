@@ -715,3 +715,7 @@ purpose is enabled by this change.
 - Bolna AI, AiSensy/WhatsApp, Resend all mocked.
 - Emergency Stop ON by default; Live Dispatch Authorization OFF.
 - `BOLNA_BACKUP_AGENT_ID` is config-only — no actual agent switching code path is active.
+
+
+## 2026-12-02 — Phase 2 Stages 2, 3 & 4 COMPLETE (Online Assessments, dev-only)
+See CHANGELOG_phase2_stage234.md. Implemented: IST assigned test-date gating; one-participation-per-candidate default + admin authorizations (same-campaign / different-campaign / round-retake) with reason+audit; cross-participation no-repeat + category-quota enforcement; consolidated one-row-per-participation Results with XLSX/CSV exports; operational Review Queue; persistent MongoDB question images; CSV/XLSX bulk question upload with validation + dedupe; admin Round/Campaign Preview + secure tokenized preview URL; candidate pre-test system check, answer summary, test-date banner; autosave out-of-order guard; admin list query optimisation. Scoring unchanged (binary exact-match). Verified: backend 41/41 + 17/17; frontend E2E iteration_75 100

@@ -1,0 +1,40 @@
+{
+  "summary": "RETEST of iteration_74 HIGH issue: PASS. Frontend E2E on the public URL, dev DB hiring_ai_testing. The candidate's history had been reset, so the full flow ran from scratch. Participation #1: Registration form, then R1 (option A on both questions) scored 2/2 qualified, then R2 ('OK') scored 1/1 shortlisted; both rounds showed COMPLETED. Admin: Authorize -> 'Another full participation — same campaign' + reason gave the toast 'Authorization recorded'. An empty reason was blocked with 'A reason is required'. Candidate after reload: R1 shows AVAILABLE + 'Start Round' and R2 shows LOCKED. Starting R1 created participation #2 (DB: participation_number 2, authz consumed=True) with NEW questions (q3,q2 vs q0,q1); it scored 2/2 and R2 unlocked. R2 in participation #2 could NOT start: 409 'Not enough unseen questions'. This is by design (no-repeat ledger; UI_Typing has only 1 question). The toast surfaces it and Review Queue logs it. Consolidated Results shows 2 rows for Retest Candidate: #1 2/2 ✓ | 1/1 ✓ shortlisted, and #2 2/2 ✓ | — in_progress. The per-round columns are dynamic. Search debounce works: typing 'retest' fired exactly 1 request and returned 2 rows. The test-date input fires no request while typing and saves on blur with the toast 'Test date saved' (changed and restored to 2026-12-02). Smoke: 4 tabs; Authorize has 3 types; Review Queue loads and Resolve works (3->2, toast 'Resolved'); Round Preview shows the sample and Secure Link gives a /assessment/preview/<token> URL. That URL renders read-only: banner, 0 inputs, no timer. Bulk modal has CSV/Excel and JSON modes. q-image upload rendered (naturalWidth 16). Precheck gates Begin Test. The submit confirm shows Answered/Unanswered. The banner shows today 2026-12-02. Regression: /home and Candidate Journey load. No page errors anywhere.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/assess/candidate/rounds", "issue": "When fresh_participation is true, participation_number still returns the completed participation's number (e.g. 1 instead of the upcoming 2). Cosmetic, only if the UI displays it."},
+      {"endpoint": "POST /candidate/rounds/{rid}/start (shortage)", "issue": "Each failed start adds a new Review Queue entry for the same shortage. 3 clicks made 3 duplicate entries; dedupe per candidate+round while unresolved. The candidate-facing message includes admin guidance ('Add more questions to the affected categories'); show a candidate-friendly message instead."},
+      {"endpoint": "GET /campaigns/{cid}/results-consolidated", "issue": "Still slow, about 2-3s per call. With debounce the stale rows stay visible for about 2-3s after typing, with no loading indicator."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Authorized re-participation with an exhausted question pool", "issue": "The dashboard shows R2 'AVAILABLE' + Start in participation #2, but Begin Test always fails with 409 because there are not enough unseen questions (UI_Typing has 1 question). Expected by design, but the candidate hits a dead end. Consider having the admin Authorize modal warn when the no-repeat pool cannot support another full participation.", "affected_selectors": ["[data-testid=begin-test]", "[data-testid^=start-round-]"]}
+    ],
+    "design_issues": [
+      {"screen": "Candidate List / Authorize", "issues": ["Native <input type=date> is still used instead of the shadcn Calendar (carried over from iteration_74)."]},
+      {"screen": "Candidate dashboard", "issues": ["After registration and while rounds load, the round state can briefly appear 'NOT STARTED' before 'AVAILABLE'. A Start click during the initial settle sometimes does not navigate. Automation needed about a 2s wait."]}
+    ]
+  },
+  "test_report_links": ["/app/test_reports/iteration_75.json"],
+  "action_items": [
+    "Optional: Authorize modal should warn when the remaining unseen questions per round are fewer than max_questions, so a new participation cannot be completed. Alternatively, add questions to UI_Typing for demo/test data.",
+    "Optional: dedupe shortage Review Queue entries per candidate+round while unresolved.",
+    "Optional: candidate-friendly shortage message.",
+    "Optional: return the upcoming participation_number when fresh_participation is true.",
+    "Optional: loading indicator on Consolidated Results during refetch."
+  ],
+  "critical_code_review_comments": [
+    "candidate.py candidate_rounds: the fresh_participation logic is correct for completed or absent participations. A participation that is 'in_progress' with a pending repeat authz correctly keeps showing the current participation.",
+    "AssessmentsHub.js CandidatesTab test-date uses defaultValue + onBlur. After load() refreshes the list, defaultValue does not re-sync unless the row remounts. This is fine because the key is c.id and the value is the same, but it is a fragile pattern.",
+    "Uploading an image in the question form without saving leaves an orphan at_images doc. Consider cleanup."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend-only request)", "frontend": "100% of requested flows pass. One expected-by-design shortage blocked R2 in participation #2."},
+  "seed_data_creation": "No new seed data. Candidate Retest Candidate now has participation #1 (completed, shortlisted) and #2 (in_progress, R1 2/2, R2 blocked by shortage). There is 1 consumed repeat_same_campaign authorization with reason 'TEST_ iteration75 retest participation #2'. The candidate test_date was toggled and restored to 2026-12-02. 1 orphan uploaded test image (t.png, 16x16). 2 open + 1 resolved shortage review-queue items.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Candidate retest1796223597@test.dev / 8YMyXGuP is now in participation #2 with R2 unstartable: UI_Typing has only 1 question and it was already seen. To test R2 again, add a TEST_ typing question to UI_Typing (6b102c760cc62e0d842f6033). Candidate start clicks need about a 2s settle after the dashboard renders. Results search responses take 2-3s, so wait at least 5s before reading rows."
+}
