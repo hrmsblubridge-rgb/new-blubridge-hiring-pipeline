@@ -46,6 +46,7 @@ import Profile from "./pages/Profile";
 import PublicJobView from "./pages/PublicJobView";
 import AssessmentsHub from "./pages/assessments/AssessmentsHub";
 import CandidateTest from "./pages/assessments/CandidateTest";
+import PreviewViewer from "./pages/assessments/PreviewViewer";
 import { Toaster } from "./components/ui/sonner";
 
 function App() {
@@ -98,6 +99,7 @@ function App() {
                         <Route path="/ai-consent" element={<AiConsentManage />} />
                         <Route path="/ai-consent/*" element={<AiConsentManage />} />
                         <Route path="/jobs/view/:openingId" element={<PublicJobView />} />
+                        <Route path="/assessment/preview/:token" element={<PreviewViewer />} />
                         <Route path="/assessment/:campaignId" element={<CandidateTest />} />
                         <Route path="/" element={<Navigate to="/home" replace />} />
                         <Route path="*" element={<Navigate to="/home" replace />} />

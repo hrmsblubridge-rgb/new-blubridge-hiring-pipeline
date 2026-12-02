@@ -97,6 +97,7 @@ class CandidateIn(BaseModel):
     email: str
     phone: str = ""
     job_role: str = ""
+    test_date: Optional[str] = None     # IST calendar date YYYY-MM-DD
     applicant_ref: Optional[str] = None
     metadata: Dict[str, Any] = {}
 
@@ -105,10 +106,24 @@ class StatusIn(BaseModel):
     status: str
 
 
+class TestDateIn(BaseModel):
+    test_date: str                      # IST calendar date YYYY-MM-DD
+
+
 class RetakeIn(BaseModel):
     campaign_id: str
     round_id: str
     candidate_id: str
+    reason: str
+    test_date: Optional[str] = None
+
+
+class AuthorizationIn(BaseModel):
+    type: str                           # repeat_same_campaign | different_campaign | round_retake
+    campaign_id: str
+    candidate_id: str
+    round_id: Optional[str] = None      # required for round_retake
+    test_date: Optional[str] = None     # IST date for the new participation/attempt
     reason: str
 
 
@@ -208,10 +223,12 @@ async def list_campaigns(request: Request):
     await C.require_admin(request)
     db = C.get_db()
     docs = await db.at_campaigns.find({"status": {"$ne": "archived"}}).sort("created_at", -1).to_list(1000)
+    cand_counts = {d["_id"]: d["n"] async for d in db.at_candidates.aggregate(
+        [{"$group": {"_id": "$campaign_id", "n": {"$sum": 1}}}])}
     out = []
     for c in docs:
         o = _campaign_out(c)
-        o["candidate_count"] = await db.at_candidates.count_documents({"campaign_id": C.sid(c["_id"])})
+        o["candidate_count"] = cand_counts.get(C.sid(c["_id"]), 0)
         o["round_count"] = len(c.get("round_ids") or [])
         out.append(o)
     return {"campaigns": out}
@@ -323,12 +340,16 @@ async def list_rounds(request: Request, include_archived: bool = Query(False)):
     db = C.get_db()
     q = {} if include_archived else {"status": {"$ne": "archived"}}
     docs = await db.at_rounds.find(q).sort("updated_at", -1).to_list(5000)
+    qcounts = {d["_id"]: d["n"] async for d in db.at_questions.aggregate(
+        [{"$match": {"active": True}}, {"$group": {"_id": "$round_id", "n": {"$sum": 1}}}])}
+    ucounts = {d["_id"]: d["n"] async for d in db.at_campaigns.aggregate(
+        [{"$unwind": "$round_ids"}, {"$group": {"_id": "$round_ids", "n": {"$sum": 1}}}])}
     out = []
     for r in docs:
         o = _round_out(r)
         rid = C.sid(r["_id"])
-        o["question_count"] = await db.at_questions.count_documents({"round_id": rid, "active": True})
-        o["usage_count"] = await db.at_campaigns.count_documents({"round_ids": rid})
+        o["question_count"] = qcounts.get(rid, 0)
+        o["usage_count"] = ucounts.get(rid, 0)
         out.append(o)
     return {"rounds": out}
 
@@ -635,6 +656,7 @@ def _candidate_out(c: Dict[str, Any], plain_password: Optional[str] = None) -> D
         "campaign_id": c.get("campaign_id"),
         "name": c.get("name"), "email": c.get("email"), "phone": c.get("phone", ""),
         "job_role": c.get("job_role", ""), "applicant_ref": c.get("applicant_ref"),
+        "test_date": c.get("test_date"),
         "created_at": C.iso(c.get("created_at")),
         "has_password": bool(c.get("password_hash")),
     }
@@ -656,6 +678,7 @@ async def _create_candidate(db, campaign_id: str, body: CandidateIn, login_metho
     doc = {
         "campaign_id": campaign_id, "name": body.name, "email": email, "phone": phone,
         "job_role": body.job_role, "applicant_ref": body.applicant_ref,
+        "test_date": C.valid_date_str(body.test_date),
         "metadata": body.metadata, "created_at": C.now_utc(), "created_by": admin,
     }
     plain = None
@@ -710,12 +733,34 @@ async def list_candidates(cid: str, request: Request):
     await C.require_admin(request)
     db = C.get_db()
     docs = await db.at_candidates.find({"campaign_id": cid}).sort("created_at", -1).to_list(100000)
+    # single aggregation for attempt + participation counts (no per-row queries)
+    att_counts = {d["_id"]: d["n"] async for d in db.at_attempts.aggregate(
+        [{"$match": {"campaign_id": cid}}, {"$group": {"_id": "$candidate_id", "n": {"$sum": 1}}}])}
+    part_counts = {d["_id"]: d["n"] async for d in db.at_participations.aggregate(
+        [{"$match": {"campaign_id": cid}}, {"$group": {"_id": "$candidate_id", "n": {"$sum": 1}}}])}
     out = []
     for c in docs:
         o = _candidate_out(c)
-        o["attempt_count"] = await db.at_attempts.count_documents({"campaign_id": cid, "candidate_id": C.sid(c["_id"])})
+        cidr = C.sid(c["_id"])
+        o["attempt_count"] = att_counts.get(cidr, 0)
+        o["participation_count"] = part_counts.get(cidr, 0)
         out.append(o)
     return {"candidates": out}
+
+
+@admin_router.post("/candidates/{cand_id}/test-date")
+async def set_candidate_test_date(cand_id: str, body: TestDateIn, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    d = C.valid_date_str(body.test_date)
+    if not d:
+        raise HTTPException(400, "Provide a valid date (YYYY-MM-DD)")
+    c = await db.at_candidates.find_one({"_id": C.oid(cand_id)})
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    await db.at_candidates.update_one({"_id": C.oid(cand_id)}, {"$set": {"test_date": d, "updated_at": C.now_utc()}})
+    await C.audit("candidate.set_test_date", admin, candidate_id=cand_id, test_date=d)
+    return {"ok": True, "test_date": d}
 
 
 @admin_router.post("/candidates/{cand_id}/reissue-password")
@@ -855,12 +900,103 @@ async def authorize_retake(body: RetakeIn, request: Request):
     doc = {
         "campaign_id": body.campaign_id, "round_id": body.round_id, "candidate_id": body.candidate_id,
         "reason": body.reason, "admin": admin, "approved_at": C.now_utc(),
+        "test_date": C.valid_date_str(body.test_date),
         "previous_attempt_numbers": prev_numbers, "new_attempt_number": (prev_numbers[-1] + 1) if prev_numbers else 2,
         "consumed": False,
     }
     res = await db.at_retakes.insert_one(doc)
     await C.audit("retake.authorize", admin, candidate_id=body.candidate_id, round_id=body.round_id, reason=body.reason)
     return {"id": C.sid(res.inserted_id), "new_attempt_number": doc["new_attempt_number"]}
+
+
+# ═══════════════════════════ authorizations (participation + retake) ═══════════════════════════
+AUTHZ_TYPES = {"repeat_same_campaign", "different_campaign", "round_retake"}
+
+
+@admin_router.post("/authorizations")
+async def create_authorization(body: AuthorizationIn, request: Request):
+    """Explicit, audited Admin authorization for an additional participation or
+    a round retake. One unconsumed authorization of a type per candidate/campaign."""
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    if body.type not in AUTHZ_TYPES:
+        raise HTTPException(400, "Invalid authorization type")
+    if not body.reason.strip():
+        raise HTTPException(400, "A reason is required")
+    cand = await db.at_candidates.find_one({"_id": C.oid(body.candidate_id)})
+    if not cand:
+        raise HTTPException(404, "Candidate not found")
+    camp = await db.at_campaigns.find_one({"_id": C.oid(body.campaign_id)})
+    if not camp:
+        raise HTTPException(404, "Campaign not found")
+    test_date = C.valid_date_str(body.test_date)
+
+    if body.type == "round_retake":
+        if not body.round_id:
+            raise HTTPException(400, "round_id is required for a round retake")
+        # delegate to the retake ledger (consumed at round start)
+        attempts = await db.at_attempts.find(
+            {"campaign_id": body.campaign_id, "round_id": body.round_id, "candidate_id": body.candidate_id}).to_list(1000)
+        if not attempts:
+            raise HTTPException(400, "Candidate has no prior attempt for this round")
+        if any(a.get("status") == "in_progress" for a in attempts):
+            raise HTTPException(409, "Candidate has an attempt still in progress")
+        if await db.at_retakes.find_one({"campaign_id": body.campaign_id, "round_id": body.round_id,
+                                         "candidate_id": body.candidate_id, "consumed": False}):
+            raise HTTPException(409, "An unused retake authorization already exists for this candidate/round")
+        prev_numbers = sorted(a.get("attempt_number", 1) for a in attempts)
+        doc = {"campaign_id": body.campaign_id, "round_id": body.round_id, "candidate_id": body.candidate_id,
+               "reason": body.reason, "admin": admin, "approved_at": C.now_utc(), "test_date": test_date,
+               "previous_attempt_numbers": prev_numbers,
+               "new_attempt_number": (prev_numbers[-1] + 1) if prev_numbers else 2, "consumed": False}
+        res = await db.at_retakes.insert_one(doc)
+        await C.audit("authorize.round_retake", admin, candidate_id=body.candidate_id,
+                      round_id=body.round_id, reason=body.reason)
+        return {"id": C.sid(res.inserted_id), "type": body.type, "new_attempt_number": doc["new_attempt_number"]}
+
+    # participation-level authorization (repeat_same_campaign / different_campaign)
+    if await db.at_participations.find_one({"campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+                                            "status": "in_progress"}):
+        raise HTTPException(409, "Candidate still has a participation in progress in this campaign")
+    if await db.at_authorizations.find_one({"campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+                                            "type": body.type, "consumed": False}):
+        raise HTTPException(409, "An unused authorization of this type already exists for this candidate")
+    doc = {"type": body.type, "campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+           "round_id": None, "test_date": test_date, "reason": body.reason, "admin": admin,
+           "created_at": C.now_utc(), "consumed": False}
+    res = await db.at_authorizations.insert_one(doc)
+    await C.audit(f"authorize.{body.type}", admin, candidate_id=body.candidate_id,
+                  campaign_id=body.campaign_id, reason=body.reason, test_date=test_date)
+    return {"id": C.sid(res.inserted_id), "type": body.type}
+
+
+@admin_router.get("/campaigns/{cid}/authorizations")
+async def list_authorizations(cid: str, request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    cand_cache = {}
+
+    async def cname(cand_id):
+        if cand_id not in cand_cache:
+            cand_cache[cand_id] = await db.at_candidates.find_one({"_id": C.oid(cand_id)}) if cand_id else None
+        c = cand_cache[cand_id] or {}
+        return c.get("name", ""), c.get("email", "")
+
+    items = []
+    async for d in db.at_authorizations.find({"campaign_id": cid}).sort("created_at", -1):
+        nm, em = await cname(d.get("candidate_id"))
+        items.append({"id": C.sid(d["_id"]), "type": d.get("type"), "candidate_id": d.get("candidate_id"),
+                      "candidate_name": nm, "candidate_email": em, "reason": d.get("reason"),
+                      "admin": d.get("admin"), "test_date": d.get("test_date"),
+                      "created_at": C.to_ist(C.parse_dt(d.get("created_at"))), "consumed": d.get("consumed")})
+    async for d in db.at_retakes.find({"campaign_id": cid}).sort("approved_at", -1):
+        nm, em = await cname(d.get("candidate_id"))
+        items.append({"id": C.sid(d["_id"]), "type": "round_retake", "candidate_id": d.get("candidate_id"),
+                      "candidate_name": nm, "candidate_email": em, "round_id": d.get("round_id"),
+                      "reason": d.get("reason"), "admin": d.get("admin"), "test_date": d.get("test_date"),
+                      "created_at": C.to_ist(C.parse_dt(d.get("approved_at"))), "consumed": d.get("consumed"),
+                      "new_attempt_number": d.get("new_attempt_number")})
+    return {"authorizations": items}
 
 
 @admin_router.get("/campaigns/{cid}/retakes")
@@ -969,3 +1105,433 @@ async def export_answers(cid: str, request: Request):
     headers = ["Email", "Attempt", "Q#", "Category", "Question", "Type",
                "Candidate Answer", "Correct Answer", "Marks"]
     return _csv_response(headers, rows, f"answers_{cid}.csv")
+
+
+# ═══════════════════════════ consolidated results (one row per participation) ═══════════════════════════
+async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
+    camp = await db.at_campaigns.find_one({"_id": C.oid(cid)})
+    if not camp:
+        raise HTTPException(404, "Campaign not found")
+    round_ids = camp.get("round_ids") or []
+    round_defs = []
+    for rid in round_ids:
+        r = await db.at_rounds.find_one({"_id": C.oid(rid)}, {"name": 1})
+        round_defs.append({"id": rid, "name": (r or {}).get("name", "Round")})
+
+    parts = await db.at_participations.find({"campaign_id": cid}).to_list(100000)
+    # fallback: synthesize participations from attempts missing participation_id
+    orphan = await db.at_attempts.find({"campaign_id": cid, "participation_id": None}).to_list(100000)
+    cand_cache = {}
+
+    async def cand(cid_):
+        if cid_ not in cand_cache:
+            cand_cache[cid_] = await db.at_candidates.find_one({"_id": C.oid(cid_)}) if cid_ else None
+        return cand_cache[cid_] or {}
+
+    rows = []
+
+    def _cell(a):
+        return {
+            "attempt_id": C.sid(a["_id"]), "round_id": a.get("round_id"),
+            "attempt_number": a.get("attempt_number"), "status": a.get("status"),
+            "submission_reason": a.get("submission_reason"),
+            "score": a.get("score"), "max_score": a.get("max_score"), "percentage": a.get("percentage"),
+            "shortlisted": a.get("shortlisted"),
+            "started_at": C.to_ist(C.parse_dt(a.get("started_at"))),
+            "submitted_at": C.to_ist(C.parse_dt(a.get("submitted_at"))),
+            "time_taken_sec": a.get("time_taken_seconds"), "remaining_sec": a.get("remaining_seconds"),
+        }
+
+    async def build_row(cand_id, pnum, part_doc, attempts):
+        c = await cand(cand_id)
+        by_round = {}
+        all_hist = {}
+        for a in attempts:
+            a = await C.maybe_expire(a)
+            rid = a.get("round_id")
+            all_hist.setdefault(rid, []).append(_cell(a))
+            cur = by_round.get(rid)
+            # prefer the latest terminal attempt; else the highest attempt number
+            better = (cur is None
+                      or (a.get("status") in C.TERMINAL and cur.get("status") not in C.TERMINAL)
+                      or (a.get("attempt_number", 0) >= (cur.get("attempt_number") or 0)
+                          and (a.get("status") in C.TERMINAL or cur.get("status") not in C.TERMINAL)))
+            if better:
+                by_round[rid] = _cell(a)
+        # overall outcome along the campaign's round order
+        outcome = "not_started"
+        if attempts:
+            outcome = "in_progress"
+            last_terminal_short = None
+            for rd in round_defs:
+                cell = by_round.get(rd["id"])
+                if not cell or cell.get("status") not in C.TERMINAL:
+                    outcome = "in_progress"; last_terminal_short = None; break
+                last_terminal_short = cell.get("shortlisted")
+                if cell.get("shortlisted") is False:
+                    outcome = "rejected"; last_terminal_short = False; break
+            else:
+                outcome = "shortlisted" if last_terminal_short else ("rejected" if last_terminal_short is False else "completed")
+        started = None
+        if part_doc:
+            started = part_doc.get("started_at")
+        if not started and attempts:
+            started = min((C.parse_dt(a.get("started_at")) for a in attempts if a.get("started_at")), default=None)
+        return {
+            "participation_id": C.sid(part_doc["_id"]) if part_doc else f"{cand_id}:{pnum}",
+            "candidate_id": cand_id, "candidate_name": c.get("name", ""),
+            "candidate_email": c.get("email", ""), "candidate_phone": c.get("phone", ""),
+            "job_role": c.get("job_role", ""),
+            "participation_number": pnum,
+            "test_date": (part_doc or {}).get("test_date") or c.get("test_date"),
+            "started_at": C.to_ist(C.parse_dt(started)) if started else None,
+            "authorized_by": (part_doc or {}).get("authorized_by"),
+            "authorization_reason": (part_doc or {}).get("authorization_reason"),
+            "rounds": by_round, "history": all_hist, "final_outcome": outcome,
+        }
+
+    for p in parts:
+        pid = C.sid(p["_id"])
+        attempts = await db.at_attempts.find({"participation_id": pid}).to_list(100000)
+        rows.append(await build_row(p.get("candidate_id"), p.get("participation_number", 1), p, attempts))
+
+    # orphan attempts (pre-migration) grouped by candidate+participation_number
+    if orphan:
+        groups: Dict[tuple, list] = {}
+        for a in orphan:
+            groups.setdefault((a.get("candidate_id"), a.get("participation_number", 1)), []).append(a)
+        for (cand_id, pnum), atts in groups.items():
+            rows.append(await build_row(cand_id, pnum, None, atts))
+
+    return {"rounds": round_defs, "rows": rows, "campaign_name": camp.get("name", "")}
+
+
+@admin_router.get("/campaigns/{cid}/results-consolidated")
+async def results_consolidated(cid: str, request: Request,
+                               q: str = Query(""), outcome: str = Query(""),
+                               sort_by: str = Query("candidate_name"), sort_dir: str = Query("asc"),
+                               page: int = Query(1), page_size: int = Query(25)):
+    await C.require_admin(request)
+    db = C.get_db()
+    data = await _consolidated_rows(db, cid)
+    rows = data["rows"]
+    if q:
+        ql = q.strip().lower()
+        rows = [r for r in rows if ql in (r["candidate_name"] or "").lower()
+                or ql in (r["candidate_email"] or "").lower()]
+    if outcome:
+        rows = [r for r in rows if r["final_outcome"] == outcome]
+
+    def _key(r):
+        if sort_by == "participation_number":
+            return r.get("participation_number") or 0
+        if sort_by == "test_date":
+            return r.get("test_date") or ""
+        if sort_by == "outcome":
+            return r.get("final_outcome") or ""
+        return (r.get(sort_by) or "").lower() if isinstance(r.get(sort_by), str) else (r.get(sort_by) or "")
+    rows = sorted(rows, key=_key, reverse=(sort_dir == "desc"))
+    total = len(rows)
+    page = max(1, page); page_size = max(1, min(200, page_size))
+    start = (page - 1) * page_size
+    paged = rows[start:start + page_size]
+    return {"rounds": data["rounds"], "campaign_name": data["campaign_name"],
+            "total": total, "page": page, "page_size": page_size, "rows": paged}
+
+
+def _round_cols():
+    return ["Score", "Max", "%", "Status", "Shortlist", "Start (IST)", "End (IST)",
+            "Time Taken (s)", "Remaining (s)", "Submission Reason", "Attempt"]
+
+
+def _consolidated_record(r, round_defs):
+    base = [r["candidate_name"], r["candidate_email"], r["candidate_phone"], r["job_role"],
+            r["participation_number"], r["test_date"] or "", r["started_at"] or "",
+            r["final_outcome"]]
+    for rd in round_defs:
+        cell = (r.get("rounds") or {}).get(rd["id"])
+        if cell:
+            sl = "Shortlisted" if cell.get("shortlisted") else ("Not Shortlisted" if cell.get("shortlisted") is False else "Pending")
+            base += [cell.get("score"), cell.get("max_score"), cell.get("percentage"), cell.get("status"),
+                     sl, cell.get("started_at") or "", cell.get("submitted_at") or "",
+                     cell.get("time_taken_sec"), cell.get("remaining_sec"),
+                     cell.get("submission_reason") or "", cell.get("attempt_number")]
+        else:
+            base += ["", "", "", "not_attempted", "", "", "", "", "", "", ""]
+    return base
+
+
+def _consolidated_headers(round_defs):
+    headers = ["Candidate", "Email", "Phone", "Job Role", "Participation #", "Test Date (IST)",
+               "Started (IST)", "Outcome"]
+    for rd in round_defs:
+        headers += [f"{rd['name']} · {c}" for c in _round_cols()]
+    return headers
+
+
+@admin_router.get("/campaigns/{cid}/export/consolidated.csv")
+async def export_consolidated_csv(cid: str, request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    data = await _consolidated_rows(db, cid)
+    headers = _consolidated_headers(data["rounds"])
+    rows = [_consolidated_record(r, data["rounds"]) for r in data["rows"]]
+    return _csv_response(headers, rows, f"consolidated_{cid}.csv")
+
+
+@admin_router.get("/campaigns/{cid}/export/consolidated.xlsx")
+async def export_consolidated_xlsx(cid: str, request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    data = await _consolidated_rows(db, cid)
+    headers = _consolidated_headers(data["rounds"])
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Consolidated Results"
+    ws.append(headers)
+    hf = Font(bold=True, color="FFFFFF")
+    fill = PatternFill("solid", fgColor="4F46E5")
+    for cell in ws[1]:
+        cell.font = hf
+        cell.fill = fill
+    for r in data["rows"]:
+        ws.append([_san(x) for x in _consolidated_record(r, data["rounds"])])
+    ws.freeze_panes = "A2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return Response(content=buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="consolidated_{cid}.xlsx"'})
+
+
+# ═══════════════════════════ operational review queue ═══════════════════════════
+@admin_router.get("/review-queue")
+async def review_queue(request: Request, campaign_id: str = Query(""),
+                       include_resolved: bool = Query(False)):
+    await C.require_admin(request)
+    db = C.get_db()
+    q: Dict[str, Any] = {}
+    if campaign_id:
+        q["campaign_id"] = campaign_id
+    if not include_resolved:
+        q["resolved"] = False
+    docs = await db.at_review_queue.find(q).sort("created_at", -1).to_list(5000)
+    cand_cache = {}
+    out = []
+    for d in docs:
+        cid_ = d.get("candidate_id")
+        if cid_ and cid_ not in cand_cache:
+            cand_cache[cid_] = await db.at_candidates.find_one({"_id": C.oid(cid_)})
+        c = cand_cache.get(cid_) or {}
+        out.append({"id": C.sid(d["_id"]), "kind": d.get("kind"), "campaign_id": d.get("campaign_id"),
+                    "candidate_name": c.get("name", ""), "candidate_email": c.get("email", ""),
+                    "round_id": d.get("round_id"), "attempt_id": d.get("attempt_id"),
+                    "detail": d.get("detail"), "severity": d.get("severity"),
+                    "created_at": C.to_ist(C.parse_dt(d.get("created_at"))), "resolved": d.get("resolved")})
+    return {"items": out}
+
+
+@admin_router.post("/review-queue/{item_id}/resolve")
+async def resolve_review(item_id: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    await db.at_review_queue.update_one({"_id": C.oid(item_id)},
+                                        {"$set": {"resolved": True, "resolved_by": admin, "resolved_at": C.now_utc()}})
+    await C.audit("review.resolve", admin, item_id=item_id)
+    return {"ok": True}
+
+
+# ═══════════════════════════ admin preview (no writes, no answer keys) ═══════════════════════════
+@admin_router.get("/rounds/{rid}/preview")
+async def admin_round_preview(rid: str, request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    r = await db.at_rounds.find_one({"_id": C.oid(rid)})
+    if not r:
+        raise HTTPException(404, "Round not found")
+    data = await C.preview_questions(r)
+    return {"round": _round_out(r), **data}
+
+
+@admin_router.post("/rounds/{rid}/preview-link")
+async def round_preview_link(rid: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    r = await db.at_rounds.find_one({"_id": C.oid(rid)})
+    if not r:
+        raise HTTPException(404, "Round not found")
+    token = C.issue_preview_token(rid, None)
+    base = C.base_url()
+    await C.audit("round.preview_link", admin, round_id=rid)
+    return {"token": token, "url": (f"{base}/assessment/preview/{token}" if base else f"/assessment/preview/{token}")}
+
+
+@admin_router.get("/campaigns/{cid}/preview")
+async def admin_campaign_preview(cid: str, request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    camp = await db.at_campaigns.find_one({"_id": C.oid(cid)})
+    if not camp:
+        raise HTTPException(404, "Campaign not found")
+    rounds = []
+    for rid in (camp.get("round_ids") or []):
+        r = await db.at_rounds.find_one({"_id": C.oid(rid)})
+        if r:
+            data = await C.preview_questions(r)
+            rounds.append({"round": _round_out(r), **data})
+    return {"campaign": _campaign_out(camp), "rounds": rounds}
+
+
+@admin_router.get("/config")
+async def assess_config(request: Request):
+    await C.require_admin(request)
+    base = C.base_url()
+    return {"base_url": base, "candidate_url_template": f"{base}/assessment/{{campaign_id}}" if base else "/assessment/{campaign_id}"}
+
+
+# ═══════════════════════════ persistent image storage (MongoDB-backed) ═══════════════════════════
+@admin_router.post("/questions/upload-image-file")
+async def upload_image_persistent(request: Request):
+    """Store an admin-uploaded question image in MongoDB (persistent, survives
+    redeploys — no dependency on ephemeral deployment filesystem). Organised by
+    round/question. Returns a relative URL served by GET /api/assess/image/{id}."""
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    payload = await request.json()
+    data_url = payload.get("data_url", "")
+    round_id = payload.get("round_id")
+    question_logical_id = payload.get("question_logical_id")
+    if not data_url.startswith("data:image/"):
+        raise HTTPException(400, "Invalid image")
+    try:
+        header, b64 = data_url.split(",", 1)
+        raw = base64.b64decode(b64)
+    except Exception:
+        raise HTTPException(400, "Invalid image encoding")
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(400, "Image too large (max 2MB)")
+    fmt = header.split("/")[1].split(";")[0].lower()
+    if fmt not in ("png", "jpeg", "jpg", "webp", "gif"):
+        raise HTTPException(400, "Unsupported image format")
+    content_type = "image/" + ("jpeg" if fmt == "jpg" else fmt)
+    from bson.binary import Binary
+    doc = {"round_id": round_id, "question_logical_id": question_logical_id,
+           "content_type": content_type, "size": len(raw), "data": Binary(raw),
+           "created_at": C.now_utc(), "created_by": admin}
+    res = await db.at_images.insert_one(doc)
+    await C.audit("image.upload", admin, image_id=C.sid(res.inserted_id), round_id=round_id)
+    return {"image_url": f"/api/assess/image/{C.sid(res.inserted_id)}", "image_id": C.sid(res.inserted_id)}
+
+
+# ═══════════════════════════ bulk question upload (CSV / XLSX) ═══════════════════════════
+def _norm_qtext(s: str) -> str:
+    return " ".join(str(s or "").split()).lower()
+
+
+def _parse_question_rows(filename: str, raw: bytes) -> List[Dict[str, Any]]:
+    name = (filename or "").lower()
+    records: List[Dict[str, str]] = []
+    if name.endswith(".xlsx"):
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        ws = wb.active
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            return []
+        headers = [str(h or "").strip().lower() for h in rows[0]]
+        for r in rows[1:]:
+            if r is None or all(v in (None, "") for v in r):
+                continue
+            records.append({headers[i]: ("" if i >= len(r) or r[i] is None else str(r[i])) for i in range(len(headers))})
+    else:
+        text = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text))
+        for r in reader:
+            records.append({(k or "").strip().lower(): (v or "") for k, v in r.items()})
+    return records
+
+
+@admin_router.post("/questions/bulk-upload-file")
+async def bulk_upload_questions_file(request: Request):
+    """Row-level validated CSV/XLSX question import with duplicate detection.
+    Columns: text, type, category, option1..option6, correct_option (1-based,
+    MCQ), correct_answer (non-MCQ)."""
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    payload = await request.json()
+    round_id = payload.get("round_id")
+    filename = payload.get("filename", "upload.csv")
+    content_b64 = payload.get("content_b64", "")
+    if not round_id:
+        raise HTTPException(400, "round_id is required")
+    if not await db.at_rounds.find_one({"_id": C.oid(round_id)}):
+        raise HTTPException(404, "Round not found")
+    try:
+        raw = base64.b64decode(content_b64.split(",", 1)[-1])
+    except Exception:
+        raise HTTPException(400, "Could not decode the uploaded file")
+    try:
+        records = _parse_question_rows(filename, raw)
+    except Exception as e:
+        raise HTTPException(400, f"Could not parse file: {e}")
+    if not records:
+        raise HTTPException(400, "The file has no data rows")
+
+    existing_keys = set()
+    async for q in db.at_questions.find({"round_id": round_id, "active": True}, {"text": 1, "type": 1}):
+        existing_keys.add((_norm_qtext(q.get("text")), q.get("type")))
+
+    created, errors, dup_skipped = 0, [], 0
+    seen_in_file = set()
+    for i, row in enumerate(records):
+        rn = i + 2  # account for header row
+        try:
+            text = (row.get("text") or row.get("question") or "").strip()
+            qtype = (row.get("type") or "mcq").strip().lower()
+            category = (row.get("category") or "General").strip() or "General"
+            if not text:
+                errors.append({"row": rn, "error": "Missing question text"}); continue
+            key = (_norm_qtext(text), qtype)
+            if key in seen_in_file:
+                dup_skipped += 1; errors.append({"row": rn, "error": "Duplicate of an earlier row in this file"}); continue
+            if key in existing_keys:
+                dup_skipped += 1; errors.append({"row": rn, "error": "Already exists in this round"}); continue
+            opts, correct_option_id, correct_answer = [], None, None
+            if qtype == "mcq":
+                for n in range(1, 7):
+                    v = (row.get(f"option{n}") or "").strip()
+                    if v:
+                        opts.append({"id": f"o{n}", "text": v, "image_url": ""})
+                if len(opts) < 2:
+                    errors.append({"row": rn, "error": "MCQ needs at least 2 options"}); continue
+                co = (row.get("correct_option") or row.get("correct") or "").strip()
+                if not co.isdigit() or not (1 <= int(co) <= len(opts)):
+                    errors.append({"row": rn, "error": f"correct_option must be 1..{len(opts)}"}); continue
+                correct_option_id = f"o{int(co)}"
+            else:
+                correct_answer = (row.get("correct_answer") or row.get("answer") or "")
+                if correct_answer == "":
+                    errors.append({"row": rn, "error": "correct_answer is required for non-MCQ"}); continue
+            body = QuestionIn(round_id=round_id, text=text, type=qtype, category=category,
+                              options=[QuestionOption(**o) for o in opts],
+                              correct_option_id=correct_option_id, correct_answer=correct_answer)
+            _validate_question(body)
+            await db.at_questions.insert_one({
+                "round_id": round_id, "logical_id": C.new_logical_id(), "version": 1,
+                "text": body.text, "type": body.type, "category": body.category,
+                "image_url": "", "options": [o.dict() for o in body.options],
+                "correct_option_id": body.correct_option_id, "correct_answer": body.correct_answer,
+                "marks": 1, "active": True,
+                "created_at": C.now_utc(), "created_by": admin, "updated_at": C.now_utc(),
+            })
+            seen_in_file.add(key)
+            existing_keys.add(key)
+            created += 1
+        except Exception as e:
+            errors.append({"row": rn, "error": str(getattr(e, "detail", e))})
+    await C.audit("question.bulk_upload", admin, round_id=round_id, created=created)
+    return {"created": created, "duplicates_skipped": dup_skipped, "errors": errors,
+            "total_rows": len(records)}

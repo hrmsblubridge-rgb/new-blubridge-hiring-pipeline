@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { Clock, Warning, CheckCircle, XCircle, CaretLeft, CaretRight, FloppyDisk, LockKey } from '@phosphor-icons/react';
 
 const API = process.env.REACT_APP_BACKEND_URL;
+const imgSrc = (u) => (!u ? '' : (u.startsWith('http') || u.startsWith('data:') ? u : `${API}${u}`));
 
 export default function CandidateTest() {
     const { campaignId } = useParams();
@@ -14,6 +15,7 @@ export default function CandidateTest() {
     const [campaign, setCampaign] = useState(null);
     const [me, setMe] = useState(null);
     const [rounds, setRounds] = useState([]);
+    const [roundsMeta, setRoundsMeta] = useState({});
     const [pendingRound, setPendingRound] = useState(null);
     const [attempt, setAttempt] = useState(null);
     const [result, setResult] = useState(null);
@@ -45,6 +47,7 @@ export default function CandidateTest() {
 
     const loadRounds = useCallback(async () => {
         const r = await cax('get', '/candidate/rounds'); setRounds(r.data.rounds || []);
+        setRoundsMeta({ test_date: r.data.test_date, date_state: r.data.date_state, today_ist: r.data.today_ist, participation_number: r.data.participation_number });
     }, [cax]);
 
     if (phase === 'loading') return <Center>Loading…</Center>;
@@ -58,7 +61,7 @@ export default function CandidateTest() {
         <div className="min-h-screen bg-slate-50 text-slate-900">
             <Header campaign={campaign} me={me} onLogout={() => { localStorage.removeItem(tokenKey); setToken(''); setPhase('login'); }} />
             <main className="max-w-3xl mx-auto px-4 py-8">
-                {phase === 'dashboard' && <Dashboard rounds={rounds} onStart={(r) => {
+                {phase === 'dashboard' && <Dashboard rounds={rounds} meta={roundsMeta} onStart={(r) => {
                     setPendingRound(r);
                     if (!me?.form_submitted && (me?.campaign?.form_fields?.length || 0) > 0 && r.order === Math.min(...rounds.map(x => x.order))) setPhase('form');
                     else if (r.state === 'in_progress') resumeRound(r);
@@ -167,13 +170,22 @@ const STATE_LABEL = {
     retake_available: { t: 'Start Retake', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Retake approved', bc: 'bg-emerald-50 text-emerald-700' },
     completed: { t: null, badge: 'Completed', bc: 'bg-slate-100 text-slate-600' },
     locked: { t: null, badge: 'Locked', bc: 'bg-slate-100 text-slate-400' },
+    scheduled: { t: null, badge: 'Scheduled', bc: 'bg-slate-100 text-slate-500' },
 };
 
-function Dashboard({ rounds, onStart }) {
+function Dashboard({ rounds, meta = {}, onStart }) {
+    const ds = meta.date_state;
     return (
         <div data-testid="candidate-dashboard">
             <h2 className="text-lg font-bold text-slate-800 mb-1">Your Assessment</h2>
-            <p className="text-sm text-slate-500 mb-6">Complete each round in order. You can take a break between rounds.</p>
+            <p className="text-sm text-slate-500 mb-4">Complete each round in order on your assigned date. You can take a break between rounds.</p>
+            {meta.test_date && (
+                <div className={`mb-6 rounded-xl px-4 py-3 text-sm border flex items-center gap-2 ${ds === 'today' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : ds === 'before' ? 'bg-indigo-50 border-indigo-200 text-indigo-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`} data-testid="test-date-banner">
+                    <span className="font-medium">Assigned test date: {meta.test_date} (IST).</span>
+                    <span>{ds === 'today' ? 'You can take your rounds today.' : ds === 'before' ? 'Please come back on your assigned date to begin.' : 'Your assigned date has passed — contact the administrator.'}</span>
+                </div>
+            )}
+            {!meta.test_date && <div className="mb-6 rounded-xl px-4 py-3 text-sm border bg-amber-50 border-amber-200 text-amber-800" data-testid="no-date-banner">No test date has been assigned yet. Please contact the administrator.</div>}
             <div className="space-y-4">
                 {rounds.map(r => {
                     const s = STATE_LABEL[r.state] || STATE_LABEL.locked;
@@ -197,6 +209,7 @@ function Dashboard({ rounds, onStart }) {
                                 </div>
                                 {s.t && <button onClick={() => onStart(r)} data-testid={`start-round-${r.id}`} className={`${s.c} text-white rounded-lg px-5 py-2.5 text-sm font-medium whitespace-nowrap`}>{s.t}</button>}
                                 {r.state === 'locked' && <span className="text-xs text-slate-400 whitespace-nowrap self-center">Complete previous round</span>}
+                                {r.state === 'scheduled' && <span className="text-xs text-slate-400 whitespace-nowrap self-center" data-testid={`scheduled-${r.id}`}>Available on your test date</span>}
                             </div>
                         </div>
                     );
@@ -240,9 +253,23 @@ function FormScreen({ me, cax, onDone }) {
     );
 }
 
-// ─────────────────────── Instructions ───────────────────────
+// ─────────────────────── Instructions + pre-test check ───────────────────────
 function Instructions({ round, onBegin, onBack }) {
     const [busy, setBusy] = useState(false);
+    const [checks, setChecks] = useState(null);
+    const [checked, setChecked] = useState(false);
+    const runCheck = () => {
+        let storage = false;
+        try { localStorage.setItem('__at_t', '1'); localStorage.removeItem('__at_t'); storage = true; } catch { storage = false; }
+        const res = [
+            { k: 'Browser scripting', ok: true },
+            { k: 'Local storage (autosave)', ok: storage },
+            { k: 'Screen-activity detection', ok: typeof document.hidden !== 'undefined' },
+            { k: 'Internet connection', ok: navigator.onLine !== false },
+            { k: 'Screen size', ok: window.innerWidth >= 360 },
+        ];
+        setChecks(res); setChecked(res.every(c => c.ok));
+    };
     return (
         <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid="instructions-screen">
             <button onClick={onBack} className="text-xs text-slate-400 hover:text-slate-600 mb-3">← Back</button>
@@ -257,11 +284,21 @@ function Instructions({ round, onBegin, onBack }) {
                     </div>
                 </div>
             )}
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 mb-5" data-testid="precheck-box">
+                <div className="flex items-center justify-between">
+                    <span className="text-sm font-medium text-slate-700">System compatibility check</span>
+                    <button onClick={runCheck} data-testid="run-precheck" className="text-xs px-3 py-1.5 rounded-lg border border-slate-300 text-slate-600 bg-white">Run check</button>
+                </div>
+                {checks && <ul className="mt-3 space-y-1.5" data-testid="precheck-results">
+                    {checks.map(c => (<li key={c.k} className="text-sm flex items-center gap-2">{c.ok ? <CheckCircle size={16} className="text-emerald-500" weight="fill" /> : <XCircle size={16} className="text-rose-500" weight="fill" />}<span className={c.ok ? 'text-slate-700' : 'text-rose-600'}>{c.k}</span></li>))}
+                </ul>}
+                <p className="text-xs text-slate-400 mt-2">This check does not start your timer.</p>
+            </div>
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 mb-5 text-sm text-slate-600">
                 Once you click <b>Begin Test</b>, the timer starts and cannot be paused. You have one attempt.
             </div>
-            <button onClick={() => { setBusy(true); onBegin(); }} disabled={busy} className="fbtn" data-testid="begin-test">{busy ? 'Starting…' : 'Begin Test'}</button>
-            <style>{`.fbtn{background:#4f46e5;color:#fff;border-radius:8px;padding:11px 28px;font-weight:600;font-size:14px}.fbtn:hover{background:#4338ca}.fbtn:disabled{opacity:.6}`}</style>
+            <button onClick={() => { setBusy(true); onBegin(); }} disabled={busy || !checked} className="fbtn" data-testid="begin-test">{busy ? 'Starting…' : (checked ? 'Begin Test' : 'Run the system check first')}</button>
+            <style>{`.fbtn{background:#4f46e5;color:#fff;border-radius:8px;padding:11px 28px;font-weight:600;font-size:14px}.fbtn:hover{background:#4338ca}.fbtn:disabled{opacity:.5;cursor:not-allowed}`}</style>
         </div>
     );
 }
@@ -332,7 +369,7 @@ function TestScreen({ attempt, cax, onFinished }) {
 
     const save = async (q_id, payload) => {
         setSaving(true);
-        const p = cax('post', `/candidate/attempts/${aid}/answer`, { q_id, ...payload })
+        const p = cax('post', `/candidate/attempts/${aid}/answer`, { q_id, ...payload, client_ts: Date.now() })
             .catch((e) => { if (e.response?.status === 409) loadResultAndFinish(); })
             .finally(() => setSaving(false));
         pendingSave.current = p;
@@ -376,7 +413,7 @@ function TestScreen({ attempt, cax, onFinished }) {
                     <span className="text-xs text-slate-400 flex items-center gap-1">{saving ? <>Saving…</> : <><FloppyDisk size={13} /> Saved</>}</span>
                 </div>
                 <p className="text-base text-slate-800 mb-5" data-testid="question-text">{q.text}</p>
-                {q.image_url && <img src={q.image_url} alt="" className="max-h-56 rounded-lg mb-5 border border-slate-200" />}
+                {q.image_url && <img src={imgSrc(q.image_url)} alt="" className="max-h-56 rounded-lg mb-5 border border-slate-200" />}
                 {q.type === 'mcq' ? (
                     <div className="space-y-2.5" data-testid="options">
                         {q.options.map(o => {
@@ -408,8 +445,13 @@ function TestScreen({ attempt, cax, onFinished }) {
             {confirmSubmit && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
                     <div className="bg-white rounded-xl p-6 max-w-sm w-full" data-testid="confirm-submit">
-                        <h3 className="font-semibold text-slate-800 mb-2">Submit your test?</h3>
-                        <p className="text-sm text-slate-500 mb-5">You answered {answered} of {questions.length} questions. You cannot change answers after submitting.</p>
+                        <h3 className="font-semibold text-slate-800 mb-2">Review before submitting</h3>
+                        <div className="flex gap-3 mb-3">
+                            <div className="flex-1 bg-emerald-50 rounded-lg p-3 text-center"><div className="text-2xl font-bold text-emerald-700" data-testid="summary-answered">{answered}</div><div className="text-xs text-emerald-700">Answered</div></div>
+                            <div className="flex-1 bg-rose-50 rounded-lg p-3 text-center"><div className="text-2xl font-bold text-rose-700" data-testid="summary-unanswered">{questions.length - answered}</div><div className="text-xs text-rose-700">Unanswered</div></div>
+                        </div>
+                        {questions.length - answered > 0 && <p className="text-xs text-slate-500 mb-4" data-testid="unanswered-list">Unanswered: {questions.map((x, i) => (answers[x.q_id] && (answers[x.q_id].selected_option_id || answers[x.q_id].text)) ? null : i + 1).filter(Boolean).join(', ')}</p>}
+                        <p className="text-sm text-slate-500 mb-5">You cannot change answers after submitting.</p>
                         <div className="flex gap-3">
                             <button onClick={submit} data-testid="confirm-submit-yes" className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium text-sm">Submit</button>
                             <button onClick={() => setConfirmSubmit(false)} className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm">Keep going</button>

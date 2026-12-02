@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { ArrowLeft, Plus, X, Copy, DownloadSimple, Key, CaretUp, CaretDown, Exam, ListChecks, Users, ChartBar } from '@phosphor-icons/react';
+import { ArrowLeft, Plus, X, Copy, DownloadSimple, Key, CaretUp, CaretDown, Exam, ListChecks, Users, ChartBar, CalendarBlank, ShieldCheck, MagnifyingGlass, ClipboardText, CheckCircle } from '@phosphor-icons/react';
 import RoundsManager from './RoundsManager';
 
 const API = process.env.REACT_APP_BACKEND_URL;
@@ -161,19 +161,26 @@ function CampaignPicker({ value, onChange, testid }) {
         <option value="">{loading ? 'Loading…' : 'Select campaign…'}</option>{campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select>);
 }
 
+// ───────── Candidate List ─────────
 function CandidatesTab() {
     const [cid, setCid] = useState('');
     const [list, setList] = useState([]);
+    const [rounds, setRounds] = useState([]);
     const [add, setAdd] = useState(false);
     const [bulk, setBulk] = useState(false);
     const [cred, setCred] = useState(null);
+    const [authz, setAuthz] = useState(null);
     const [method, setMethod] = useState('password');
     const load = useCallback(async () => {
         if (!cid) { setList([]); return; }
-        try { const [c, det] = await Promise.all([ax.get(`/campaigns/${cid}/candidates`), ax.get(`/campaigns/${cid}`)]); setList(c.data.candidates || []); setMethod(det.data.login_method); } catch (e) { err(e); }
+        try {
+            const [c, det] = await Promise.all([ax.get(`/campaigns/${cid}/candidates`), ax.get(`/campaigns/${cid}`)]);
+            setList(c.data.candidates || []); setMethod(det.data.login_method); setRounds(det.data.rounds || []);
+        } catch (e) { err(e); }
     }, [cid]);
     useEffect(() => { load(); }, [load]);
     const reissue = async (id) => { try { const r = await ax.post(`/candidates/${id}/reissue-password`); setCred(r.data.temp_password); } catch (e) { err(e); } };
+    const setDate = async (id, test_date) => { if (!test_date) return; try { await ax.post(`/candidates/${id}/test-date`, { test_date }); toast.success('Test date saved'); load(); } catch (e) { err(e); } };
     return (
         <div>
             <div className="flex justify-between items-center mb-5 gap-3 flex-wrap">
@@ -184,13 +191,19 @@ function CandidatesTab() {
             {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to manage its candidates.</div> :
                 list.length === 0 ? <div className="text-center py-16 text-zinc-600">No candidates assigned.</div> : (
                 <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="candidates-table">
-                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Phone</th><th className="pr-4">Attempts</th><th></th></tr></thead>
+                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Test Date (IST)</th><th className="pr-4">Participations</th><th className="pr-4">Attempts</th><th></th></tr></thead>
                     <tbody>{list.map(c => (<tr key={c.id} className="border-b border-zinc-900" data-testid={`candidate-${c.id}`}>
-                        <td className="py-2.5 pr-4">{c.name}</td><td className="pr-4 text-zinc-400">{c.email}</td><td className="pr-4 text-zinc-400">{c.phone}</td><td className="pr-4">{c.attempt_count}</td>
-                        <td className="text-right">{method === 'password' && <button onClick={() => reissue(c.id)} className="text-xs text-indigo-400 flex items-center gap-1 ml-auto"><Key size={13} /> Reissue</button>}</td></tr>))}</tbody>
+                        <td className="py-2.5 pr-4">{c.name}</td><td className="pr-4 text-zinc-400">{c.email}</td>
+                        <td className="pr-4"><input type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onChange={e => setDate(c.id, e.target.value)} className={inp + ' !py-1 !px-2 w-40'} /></td>
+                        <td className="pr-4">{c.participation_count ?? 0}</td><td className="pr-4">{c.attempt_count}</td>
+                        <td className="text-right whitespace-nowrap">
+                            <button onClick={() => setAuthz(c)} data-testid={`authorize-${c.id}`} className="text-xs text-amber-400 inline-flex items-center gap-1 mr-3"><ShieldCheck size={13} /> Authorize</button>
+                            {method === 'password' && <button onClick={() => reissue(c.id)} className="text-xs text-indigo-400 inline-flex items-center gap-1"><Key size={13} /> Reissue</button>}
+                        </td></tr>))}</tbody>
                 </table></div>)}
             {add && <AddCandidate cid={cid} onClose={() => { setAdd(false); load(); }} onCred={setCred} />}
             {bulk && <BulkCandidate cid={cid} onClose={() => { setBulk(false); load(); }} />}
+            {authz && <AuthorizeModal cid={cid} cand={authz} rounds={rounds} onClose={() => { setAuthz(null); load(); }} />}
             {cred && <Modal title="Temporary Password" onClose={() => setCred(null)}><code className="block bg-zinc-900 border border-zinc-800 rounded px-4 py-3 text-indigo-300 text-lg" data-testid="temp-password">{cred}</code>
                 <button onClick={() => setCred(null)} className="w-full mt-4 py-2.5 bg-zinc-800 rounded">Done</button></Modal>}
         </div>
@@ -198,56 +211,172 @@ function CandidatesTab() {
 }
 
 function AddCandidate({ cid, onClose, onCred }) {
-    const [f, setF] = useState({ name: '', email: '', phone: '', job_role: '' });
+    const [f, setF] = useState({ name: '', email: '', phone: '', job_role: '', test_date: '' });
     const save = async () => { try { const r = await ax.post(`/campaigns/${cid}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); } };
     return (<Modal title="Add Candidate" onClose={onClose}>
         <Field label="Name *"><input className={inp} data-testid="cand-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
         <Field label="Email *"><input className={inp} data-testid="cand-email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
         <Field label="Phone"><input className={inp} data-testid="cand-phone" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
+        <Field label="Assigned Test Date (IST)"><input type="date" className={inp} data-testid="cand-test-date" value={f.test_date} onChange={e => setF({ ...f, test_date: e.target.value })} /></Field>
         <button onClick={save} data-testid="save-candidate" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Add Candidate</button></Modal>);
 }
 function BulkCandidate({ cid, onClose }) {
     const [text, setText] = useState('');
     const run = async () => {
-        const rows = text.split('\n').map(l => l.trim()).filter(Boolean).map(l => { const [name, email, phone] = l.split(',').map(x => (x || '').trim()); return { name, email, phone }; });
+        const rows = text.split('\n').map(l => l.trim()).filter(Boolean).map(l => { const [name, email, phone, test_date] = l.split(',').map(x => (x || '').trim()); return { name, email, phone, test_date }; });
         try { const r = await ax.post(`/campaigns/${cid}/candidates/bulk`, { candidates: rows }); toast.success(`Added ${r.data.created_count}, skipped ${r.data.skipped}`); onClose(); } catch (e) { err(e); }
     };
-    return (<Modal title="Bulk Upload Candidates" onClose={onClose} wide><p className="text-xs text-zinc-500 mb-2">One per line: <code>Name, email@x.com, 9999999999</code></p>
+    return (<Modal title="Bulk Upload Candidates" onClose={onClose} wide><p className="text-xs text-zinc-500 mb-2">One per line: <code>Name, email@x.com, 9999999999, 2026-12-10</code> (phone & date optional)</p>
         <textarea className={inp + ' font-mono text-xs'} rows={8} value={text} onChange={e => setText(e.target.value)} data-testid="bulk-cand-text" />
         <button onClick={run} className="w-full mt-4 py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium" data-testid="bulk-cand-submit">Upload</button></Modal>);
 }
 
-// ───────── Results ─────────
+function AuthorizeModal({ cid, cand, rounds, onClose }) {
+    const [type, setType] = useState('repeat_same_campaign');
+    const [roundId, setRoundId] = useState(rounds[0]?.id || '');
+    const [testDate, setTestDate] = useState('');
+    const [reason, setReason] = useState('');
+    const [busy, setBusy] = useState(false);
+    const submit = async () => {
+        if (!reason.trim()) { toast.error('A reason is required'); return; }
+        if (type === 'round_retake' && !roundId) { toast.error('Select a round'); return; }
+        setBusy(true);
+        try {
+            await ax.post('/authorizations', { type, campaign_id: cid, candidate_id: cand.id, round_id: type === 'round_retake' ? roundId : null, test_date: testDate || null, reason });
+            toast.success('Authorization recorded'); onClose();
+        } catch (e) { err(e); } finally { setBusy(false); }
+    };
+    return (<Modal title={`Authorize · ${cand.name}`} onClose={onClose}>
+        <p className="text-xs text-zinc-500 mb-4">All authorizations are recorded with your name, a timestamp and the reason. Previous attempts, scores and history are always preserved.</p>
+        <Field label="Authorization Type"><select className={inp} data-testid="authz-type" value={type} onChange={e => setType(e.target.value)}>
+            <option value="repeat_same_campaign">Another full participation — same campaign</option>
+            <option value="different_campaign">Participate in a different campaign</option>
+            <option value="round_retake">Retake one round (this participation)</option>
+        </select></Field>
+        {type === 'round_retake' && <Field label="Round"><select className={inp} data-testid="authz-round" value={roundId} onChange={e => setRoundId(e.target.value)}>
+            {rounds.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></Field>}
+        {type !== 'round_retake' && <Field label="New Assigned Test Date (IST) — optional, defaults to candidate's date"><input type="date" className={inp} data-testid="authz-date" value={testDate} onChange={e => setTestDate(e.target.value)} /></Field>}
+        <Field label="Reason *"><textarea className={inp} rows={3} data-testid="authz-reason" value={reason} onChange={e => setReason(e.target.value)} placeholder="Why is this additional attempt/participation being granted?" /></Field>
+        <button onClick={submit} disabled={busy} data-testid="authz-submit" className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 rounded font-medium">{busy ? 'Saving…' : 'Record Authorization'}</button>
+    </Modal>);
+}
+
+// ───────── Results (consolidated: one row per participation) ─────────
+const OUTCOME = { shortlisted: 'text-emerald-400', completed: 'text-emerald-400', rejected: 'text-rose-400', in_progress: 'text-amber-400', not_started: 'text-zinc-500' };
 function ResultsTab() {
     const [cid, setCid] = useState('');
-    const [rows, setRows] = useState([]);
-    const [detail, setDetail] = useState(null);
-    const load = useCallback(async () => { if (!cid) { setRows([]); return; } try { const r = await ax.get(`/campaigns/${cid}/results`); setRows(r.data.results || []); } catch (e) { err(e); } }, [cid]);
-    useEffect(() => { load(); }, [load]);
-    const dl = (w) => window.open(`${API}/api/assess/admin/campaigns/${cid}/export/${w}.csv`, '_blank');
-    const openDetail = async (id) => { try { const r = await ax.get(`/attempts/${id}`); setDetail(r.data); } catch (e) { err(e); } };
+    const [view, setView] = useState('results');
     return (
         <div>
             <div className="flex gap-3 mb-5 items-center flex-wrap">
                 <CampaignPicker value={cid} onChange={setCid} testid="results-campaign-picker" />
-                {cid && <div className="ml-auto flex gap-2">
-                    <button onClick={() => dl('results')} data-testid="export-results" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> Results CSV</button>
-                    <button onClick={() => dl('answers')} data-testid="export-answers" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> Answers CSV</button></div>}
+                {cid && <div className="ml-auto flex gap-1 bg-zinc-900 border border-zinc-800 rounded-lg p-1">
+                    <button onClick={() => setView('results')} data-testid="view-results" className={`px-3 py-1.5 rounded text-xs ${view === 'results' ? 'bg-indigo-700 text-white' : 'text-zinc-400'}`}>Consolidated Results</button>
+                    <button onClick={() => setView('review')} data-testid="view-review" className={`px-3 py-1.5 rounded text-xs ${view === 'review' ? 'bg-indigo-700 text-white' : 'text-zinc-400'}`}>Review Queue</button>
+                </div>}
             </div>
             {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to view results.</div> :
-                rows.length === 0 ? <div className="text-center py-16 text-zinc-600">No attempts yet.</div> : (
-                <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="results-table">
-                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-3">Candidate</th><th className="pr-3">Round</th><th className="pr-3">#</th><th className="pr-3">Status</th><th className="pr-3">Score</th><th className="pr-3">Shortlist</th><th></th></tr></thead>
-                    <tbody>{rows.map(r => (<tr key={r.id} className="border-b border-zinc-900" data-testid={`result-${r.id}`}>
-                        <td className="py-2.5 pr-3"><div>{r.candidate_name}</div><div className="text-xs text-zinc-500">{r.candidate_email}</div></td>
-                        <td className="pr-3">{r.round_name}</td><td className="pr-3">{r.attempt_number}</td><td className="pr-3 text-xs">{r.status}</td><td className="pr-3">{r.score}/{r.max_score}</td>
-                        <td className="pr-3">{r.shortlisted === null ? '—' : r.shortlisted ? <span className="text-emerald-400">Yes</span> : <span className="text-rose-400">No</span>}</td>
-                        <td className="text-right"><button onClick={() => openDetail(r.id)} className="text-xs text-indigo-400" data-testid={`view-attempt-${r.id}`}>Review</button></td></tr>))}</tbody>
-                </table></div>)}
-            {detail && <AttemptDetail a={detail} onClose={() => setDetail(null)} />}
+                view === 'results' ? <Consolidated cid={cid} /> : <ReviewQueue cid={cid} />}
         </div>
     );
 }
+
+function Consolidated({ cid }) {
+    const [data, setData] = useState({ rounds: [], rows: [], total: 0 });
+    const [q, setQ] = useState(''); const [outcome, setOutcome] = useState('');
+    const [sortBy, setSortBy] = useState('candidate_name'); const [sortDir, setSortDir] = useState('asc');
+    const [page, setPage] = useState(1); const pageSize = 25;
+    const [detail, setDetail] = useState(null);
+    const load = useCallback(async () => {
+        try { const r = await ax.get(`/campaigns/${cid}/results-consolidated`, { params: { q, outcome, sort_by: sortBy, sort_dir: sortDir, page, page_size: pageSize } }); setData(r.data); } catch (e) { err(e); }
+    }, [cid, q, outcome, sortBy, sortDir, page]);
+    useEffect(() => { load(); }, [load]);
+    const dl = (path) => window.open(`${API}/api/assess/admin/campaigns/${cid}/export/${path}`, '_blank');
+    const sort = (k) => { if (sortBy === k) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortBy(k); setSortDir('asc'); } };
+    const pages = Math.max(1, Math.ceil(data.total / pageSize));
+    return (
+        <div>
+            <div className="flex gap-2 mb-4 flex-wrap items-center">
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp + ' pl-8 w-56'} placeholder="Search name / email" value={q} data-testid="results-search" onChange={e => { setPage(1); setQ(e.target.value); }} /></div>
+                <select className={inp + ' w-44'} value={outcome} data-testid="results-outcome-filter" onChange={e => { setPage(1); setOutcome(e.target.value); }}>
+                    <option value="">All outcomes</option><option value="shortlisted">Shortlisted</option><option value="completed">Completed</option><option value="rejected">Rejected</option><option value="in_progress">In progress</option></select>
+                <div className="ml-auto flex gap-2">
+                    <button onClick={() => dl('consolidated.xlsx')} data-testid="export-xlsx" className="flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-600 rounded text-sm"><DownloadSimple size={15} /> Consolidated XLSX</button>
+                    <button onClick={() => dl('consolidated.csv')} data-testid="export-consolidated-csv" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> CSV</button>
+                    <button onClick={() => dl('answers.csv')} data-testid="export-answers" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> Answers</button>
+                </div>
+            </div>
+            {data.rows.length === 0 ? <div className="text-center py-16 text-zinc-600">No participations yet.</div> : (
+                <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="consolidated-table">
+                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800">
+                        <th className="py-2 pr-3 cursor-pointer" onClick={() => sort('candidate_name')}>Candidate</th>
+                        <th className="pr-3 cursor-pointer" onClick={() => sort('participation_number')}>Part.</th>
+                        <th className="pr-3 cursor-pointer" onClick={() => sort('test_date')}>Test Date</th>
+                        {data.rounds.map(rd => <th key={rd.id} className="pr-3">{rd.name}</th>)}
+                        <th className="pr-3 cursor-pointer" onClick={() => sort('outcome')}>Outcome</th><th></th></tr></thead>
+                    <tbody>{data.rows.map(r => (<tr key={r.participation_id} className="border-b border-zinc-900" data-testid={`crow-${r.participation_id}`}>
+                        <td className="py-2.5 pr-3"><div>{r.candidate_name}</div><div className="text-xs text-zinc-500">{r.candidate_email}</div></td>
+                        <td className="pr-3">#{r.participation_number}</td>
+                        <td className="pr-3 text-xs text-zinc-400">{r.test_date || '—'}</td>
+                        {data.rounds.map(rd => { const cell = (r.rounds || {})[rd.id]; return (<td key={rd.id} className="pr-3 text-xs">{cell ? <span><b className="text-zinc-200">{cell.score}/{cell.max_score}</b> {cell.shortlisted === true ? <span className="text-emerald-400">✓</span> : cell.shortlisted === false ? <span className="text-rose-400">✗</span> : ''}</span> : <span className="text-zinc-600">—</span>}</td>); })}
+                        <td className={`pr-3 text-xs font-medium ${OUTCOME[r.final_outcome] || ''}`}>{r.final_outcome}</td>
+                        <td className="text-right"><button onClick={() => setDetail(r)} data-testid={`detail-${r.participation_id}`} className="text-xs text-indigo-400">Details</button></td></tr>))}</tbody>
+                </table></div>)}
+            {pages > 1 && <div className="flex items-center gap-3 justify-end mt-4 text-sm">
+                <button disabled={page <= 1} onClick={() => setPage(p => p - 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Prev</button>
+                <span className="text-zinc-500">Page {page} / {pages}</span>
+                <button disabled={page >= pages} onClick={() => setPage(p => p + 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Next</button></div>}
+            {detail && <ParticipationDetail row={detail} rounds={data.rounds} onClose={() => setDetail(null)} />}
+        </div>
+    );
+}
+
+function ParticipationDetail({ row, rounds, onClose }) {
+    const [attempt, setAttempt] = useState(null);
+    const openAttempt = async (id) => { try { const r = await ax.get(`/attempts/${id}`); setAttempt(r.data); } catch (e) { err(e); } };
+    return (<Modal title={`${row.candidate_name} · Participation #${row.participation_number}`} onClose={onClose} wide>
+        <div className="text-xs text-zinc-400 grid grid-cols-2 gap-2 mb-4">
+            <span>Email: <b className="text-zinc-200">{row.candidate_email}</b></span>
+            <span>Test Date: <b className="text-zinc-200">{row.test_date || '—'}</b></span>
+            <span>Started: {row.started_at || '—'}</span>
+            <span>Outcome: <b className={OUTCOME[row.final_outcome]}>{row.final_outcome}</b></span>
+            {row.authorized_by && <span className="col-span-2 text-amber-300">Authorized by {row.authorized_by}: {row.authorization_reason}</span>}
+        </div>
+        <div className="space-y-3" data-testid="participation-rounds">
+            {rounds.map(rd => { const cell = (row.rounds || {})[rd.id]; const hist = (row.history || {})[rd.id] || []; return (
+                <div key={rd.id} className="bg-zinc-900 border border-zinc-800 rounded-lg p-3">
+                    <div className="flex items-center gap-2"><span className="font-medium text-sm">{rd.name}</span>
+                        {cell ? <span className="text-xs text-zinc-400">{cell.score}/{cell.max_score} ({cell.percentage}%) · {cell.status} · {cell.shortlisted === true ? 'Shortlisted' : cell.shortlisted === false ? 'Not shortlisted' : 'Pending'}</span> : <span className="text-xs text-zinc-600">Not attempted</span>}
+                        {cell && <button onClick={() => openAttempt(cell.attempt_id)} className="ml-auto text-xs text-indigo-400">Review latest</button>}</div>
+                    {hist.length > 1 && <div className="mt-2 text-xs text-zinc-500">History: {hist.map((h, i) => <button key={i} onClick={() => openAttempt(h.attempt_id)} className="underline mr-2">#{h.attempt_number} ({h.score}/{h.max_score})</button>)}</div>}
+                </div>); })}
+        </div>
+        {attempt && <AttemptDetail a={attempt} onClose={() => setAttempt(null)} />}
+    </Modal>);
+}
+
+function ReviewQueue({ cid }) {
+    const [items, setItems] = useState([]);
+    const [resolved, setResolved] = useState(false);
+    const load = useCallback(async () => { try { const r = await ax.get('/review-queue', { params: { campaign_id: cid, include_resolved: resolved } }); setItems(r.data.items || []); } catch (e) { err(e); } }, [cid, resolved]);
+    useEffect(() => { load(); }, [load]);
+    const resolve = async (id) => { try { await ax.post(`/review-queue/${id}/resolve`); toast.success('Resolved'); load(); } catch (e) { err(e); } };
+    const KIND = { question_shortage: 'Question shortage', inactivity_auto_submit: 'Inactivity auto-submit', time_auto_submit: 'Time auto-submit', technical_interruption: 'Technical interruption', assessment_error: 'Assessment error' };
+    return (
+        <div data-testid="review-queue">
+            <label className="flex items-center gap-2 text-xs text-zinc-400 mb-4"><input type="checkbox" checked={resolved} onChange={e => setResolved(e.target.checked)} /> Show resolved</label>
+            {items.length === 0 ? <div className="text-center py-16 text-zinc-600">Nothing needs review. 🎉</div> : (
+                <div className="space-y-2">{items.map(i => (<div key={i.id} className={`flex items-center gap-3 border rounded-lg px-4 py-3 ${i.severity === 'warning' ? 'border-amber-800 bg-amber-900/10' : 'border-zinc-800 bg-zinc-900'}`} data-testid={`review-${i.id}`}>
+                    <ClipboardText size={18} className="text-amber-400 shrink-0" />
+                    <div className="flex-1 min-w-0"><div className="text-sm">{KIND[i.kind] || i.kind}{i.candidate_name ? ` · ${i.candidate_name}` : ''}</div>
+                        <div className="text-xs text-zinc-500">{i.detail}</div><div className="text-[10px] text-zinc-600 mt-0.5">{i.created_at}</div></div>
+                    {!i.resolved ? <button onClick={() => resolve(i.id)} data-testid={`resolve-${i.id}`} className="text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded inline-flex items-center gap-1"><CheckCircle size={13} /> Resolve</button>
+                        : <span className="text-xs text-emerald-400">Resolved</span>}
+                </div>))}</div>)}
+        </div>
+    );
+}
+
 function AttemptDetail({ a, onClose }) {
     return (<Modal title={`${a.candidate_name} · ${a.round_name} · Attempt ${a.attempt_number}`} onClose={onClose} wide>
         <div className="text-sm text-zinc-400 mb-4 grid grid-cols-2 gap-2"><span>Status: <b className="text-white">{a.status}</b></span><span>Score: <b className="text-white">{a.score}/{a.max_score} ({a.percentage}%)</b></span>

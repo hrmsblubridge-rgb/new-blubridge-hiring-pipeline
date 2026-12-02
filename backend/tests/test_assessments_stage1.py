@@ -74,6 +74,8 @@ ck("duplicate copies questions with new logical ids", len(dql) == 5 and dql[0]["
 # 5) candidate flow on new model
 cand = a("post", f"/campaigns/{cid}/candidates", json={"name": "C", "email": f"c{stamp}@t.dev"}).json()
 pw = cand["temp_password"]
+today_ist = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+ck("assign test date (IST today)", a("post", f"/candidates/{cand['id']}/test-date", json={"test_date": today_ist}).status_code == 200)
 cs = requests.Session()
 def cq(m, p, t, **k):
     h = k.pop("headers", {}); h["Authorization"] = f"Bearer {t}"; return cs.request(m, B + "/api/assess" + p, headers=h, **k)

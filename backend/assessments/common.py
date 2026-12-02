@@ -85,6 +85,33 @@ def to_ist(dt: Optional[datetime]) -> Optional[str]:
     return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def ist_today_str() -> str:
+    """Current calendar date in Asia/Kolkata as YYYY-MM-DD."""
+    return now_utc().astimezone(IST).strftime("%Y-%m-%d")
+
+
+def ist_date_str(dt: Optional[datetime]) -> Optional[str]:
+    d = parse_dt(dt)
+    return d.astimezone(IST).strftime("%Y-%m-%d") if d else None
+
+
+def valid_date_str(v) -> Optional[str]:
+    """Accept 'YYYY-MM-DD' (IST calendar date). Returns normalised string or None."""
+    if not v:
+        return None
+    try:
+        d = datetime.strptime(str(v).strip()[:10], "%Y-%m-%d")
+        return d.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def base_url() -> str:
+    """Canonical public base URL from configured env (no trailing slash)."""
+    b = os.environ.get("PUBLIC_BASE_URL") or os.environ.get("FRONTEND_URL") or ""
+    return b.rstrip("/")
+
+
 # ─────────────────────────── id helpers ───────────────────────────
 def oid(v) -> ObjectId:
     try:
@@ -119,6 +146,26 @@ def issue_candidate_token(candidate_id: str, campaign_id: str) -> str:
         "exp": now_utc() + timedelta(hours=_CAND_TOKEN_HOURS),
     }
     return jwt.encode(payload, _JWT_SECRET, algorithm=_JWT_ALG)
+
+
+def issue_preview_token(round_id: Optional[str], campaign_id: Optional[str]) -> str:
+    payload = {
+        "rid": round_id, "camp": campaign_id, "type": "assess_preview",
+        "exp": now_utc() + timedelta(hours=24),
+    }
+    return jwt.encode(payload, _JWT_SECRET, algorithm=_JWT_ALG)
+
+
+def decode_preview_token(token: str) -> Dict[str, Any]:
+    try:
+        payload = jwt.decode(token, _JWT_SECRET, algorithms=[_JWT_ALG])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Preview link has expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid preview link")
+    if payload.get("type") != "assess_preview":
+        raise HTTPException(401, "Invalid preview link")
+    return payload
 
 
 async def require_candidate(request: Request) -> Dict[str, str]:
@@ -244,12 +291,18 @@ async def allocate_questions(round_doc: Dict[str, Any], campaign_id: str,
                 continue
             picks.extend(random.sample(avail, need))
         if shortages:
+            await log_review("question_shortage", campaign_id, candidate_id=candidate_id,
+                             round_id=sid(round_doc["_id"]), severity="warning",
+                             detail="Insufficient unseen questions: " + "; ".join(shortages))
             raise HTTPException(409, "Not enough unseen questions to start this attempt — "
                                      + "; ".join(shortages)
                                      + ". Add more questions to the affected categories.")
     else:
         avail = await _pool(None)
         if len(avail) < max_q:
+            await log_review("question_shortage", campaign_id, candidate_id=candidate_id,
+                             round_id=sid(round_doc["_id"]), severity="warning",
+                             detail=f"Insufficient unseen questions: need {max_q}, only {len(avail)} unseen.")
             raise HTTPException(409, f"Not enough unseen questions to start this attempt — "
                                      f"need {max_q}, only {len(avail)} unseen available. "
                                      f"Add {max_q - len(avail)} more questions.")
@@ -397,6 +450,10 @@ async def _sweep_once():
         deadline = parse_dt(a.get("deadline_at"))
         if deadline and now >= deadline:
             await finalize_attempt(a, "time")
+            await log_review("time_auto_submit", a.get("campaign_id"),
+                             candidate_id=a.get("candidate_id"), round_id=a.get("round_id"),
+                             attempt_id=sid(a["_id"]), severity="info",
+                             detail="Attempt auto-submitted: time expired.")
             continue
         # 2) screen-inactivity: an open inactivity window that exceeds threshold
         ina = parse_dt(a.get("inactivity_start"))
@@ -419,6 +476,10 @@ async def _sweep_once():
                     "submission_reason": "AUTO_SUBMITTED_SCREEN_INACTIVE",
                 })
                 await finalize_attempt(a, "inactive")
+                await log_review("inactivity_auto_submit", a.get("campaign_id"),
+                                 candidate_id=a.get("candidate_id"), round_id=a.get("round_id"),
+                                 attempt_id=sid(a["_id"]), severity="warning",
+                                 detail=f"Auto-submitted after {int((now - ina).total_seconds())}s away (threshold {thr}s).")
 
 
 async def _sweep_loop():
@@ -451,18 +512,137 @@ async def ensure_assess_indexes():
         await _db.at_rounds.create_index([("active", 1), ("status", 1)])
         await _db.at_candidates.create_index([("campaign_id", 1), ("email", 1)], unique=True)
         await _db.at_candidates.create_index([("campaign_id", 1), ("phone", 1)])
+        await _db.at_candidates.create_index([("email", 1)])
+        # attempts unique key now includes participation_number (multi-participation support)
+        try:
+            await _db.at_attempts.drop_index("campaign_id_1_round_id_1_candidate_id_1_attempt_number_1")
+        except Exception:
+            pass
         await _db.at_attempts.create_index(
-            [("campaign_id", 1), ("round_id", 1), ("candidate_id", 1), ("attempt_number", 1)],
-            unique=True,
+            [("campaign_id", 1), ("round_id", 1), ("candidate_id", 1),
+             ("participation_number", 1), ("attempt_number", 1)],
+            unique=True, name="attempt_unique_v2",
         )
+        await _db.at_attempts.create_index([("participation_id", 1)])
         await _db.at_attempts.create_index([("status", 1)])
         await _db.at_attempts.create_index([("candidate_id", 1), ("campaign_id", 1)])
+        await _db.at_participations.create_index(
+            [("campaign_id", 1), ("candidate_id", 1), ("participation_number", 1)], unique=True)
+        await _db.at_participations.create_index([("campaign_id", 1)])
+        await _db.at_participations.create_index([("candidate_id", 1)])
+        await _db.at_authorizations.create_index(
+            [("campaign_id", 1), ("candidate_id", 1), ("type", 1), ("consumed", 1)])
+        await _db.at_review_queue.create_index([("campaign_id", 1), ("resolved", 1), ("created_at", -1)])
         await _db.at_incidents.create_index([("campaign_id", 1), ("candidate_id", 1)])
         await _db.at_form_responses.create_index([("campaign_id", 1), ("candidate_id", 1)], unique=True)
         await _db.at_rate_limits.create_index([("ts", 1)])
         log.info("assessment indexes ensured")
     except Exception:
         log.exception("ensure_assess_indexes failed")
+
+
+# ─────────────────────────── participations & authorizations ───────────────────────────
+async def sibling_candidate_ids(email: str) -> List[str]:
+    """All candidate record ids sharing this email (same person across campaigns)."""
+    email = norm_email(email)
+    ids = []
+    async for c in _db.at_candidates.find({"email": email}, {"_id": 1}):
+        ids.append(sid(c["_id"]))
+    return ids
+
+
+async def person_participation_count(email: str) -> int:
+    ids = await sibling_candidate_ids(email)
+    if not ids:
+        return 0
+    return await _db.at_participations.count_documents({"candidate_id": {"$in": ids}})
+
+
+async def latest_participation(campaign_id: str, candidate_id: str) -> Optional[Dict[str, Any]]:
+    return await _db.at_participations.find_one(
+        {"campaign_id": campaign_id, "candidate_id": candidate_id},
+        sort=[("participation_number", -1)],
+    )
+
+
+async def participation_for_attempt(campaign_id: str, candidate_id: str, round_id: str) -> Optional[Dict[str, Any]]:
+    """The participation that owns the most recent attempt of this round (for retakes),
+    else the latest participation."""
+    a = await _db.at_attempts.find_one(
+        {"campaign_id": campaign_id, "candidate_id": candidate_id, "round_id": round_id,
+         "participation_id": {"$ne": None}},
+        sort=[("attempt_number", -1)],
+    )
+    if a and a.get("participation_id"):
+        p = await _db.at_participations.find_one({"_id": oid(a["participation_id"])})
+        if p:
+            return p
+    return await latest_participation(campaign_id, candidate_id)
+
+
+# ─────────────────────────── operational review queue ───────────────────────────
+async def log_review(kind: str, campaign_id: Optional[str], *, candidate_id: Optional[str] = None,
+                     round_id: Optional[str] = None, attempt_id: Optional[str] = None,
+                     detail: str = "", severity: str = "info", meta: Optional[Dict[str, Any]] = None):
+    """Centralised operational queue entry (inactivity, interruptions, retake
+    issues, question shortages, assessment errors). Never grades anything."""
+    try:
+        await _db.at_review_queue.insert_one({
+            "kind": kind, "campaign_id": campaign_id, "candidate_id": candidate_id,
+            "round_id": round_id, "attempt_id": attempt_id, "detail": detail,
+            "severity": severity, "meta": meta or {}, "created_at": now_utc(), "resolved": False,
+        })
+    except Exception:
+        log.exception("log_review failed")
+
+
+# ─────────────────────────── preview (no writes, no answer keys) ───────────────────────────
+async def preview_questions(round_doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a sample question set for an admin preview. Honours quotas/shuffle,
+    ignores the no-repeat ledger, creates NO attempt and leaks NO answer keys."""
+    quotas = round_doc.get("category_quotas") or []
+    max_q = int(round_doc.get("max_questions") or 0)
+    rid = sid(round_doc["_id"])
+
+    async def _pool(category):
+        q = {"round_id": rid, "active": True}
+        if category:
+            q["category"] = category
+        return await _db.at_questions.find(q).to_list(length=100000)
+
+    picks, warnings = [], []
+    if quotas:
+        for item in quotas:
+            cat, need = item.get("category"), int(item.get("count") or 0)
+            if need <= 0:
+                continue
+            avail = await _pool(cat)
+            if len(avail) < need:
+                warnings.append(f"'{cat}': need {need}, only {len(avail)} available")
+            picks.extend(random.sample(avail, min(need, len(avail))))
+    else:
+        avail = await _pool(None)
+        if len(avail) < max_q:
+            warnings.append(f"need {max_q}, only {len(avail)} available")
+        picks.extend(random.sample(avail, min(max_q, len(avail))))
+
+    if round_doc.get("shuffle_questions"):
+        random.shuffle(picks)
+    out = []
+    for idx, q in enumerate(picks):
+        options = q.get("options") or []
+        if q.get("type") == "mcq" and round_doc.get("shuffle_options"):
+            options = options[:]
+            random.shuffle(options)
+        out.append({
+            "q_id": q.get("logical_id"), "number": idx + 1, "type": q.get("type"),
+            "category": q.get("category") or "", "text": q.get("text") or "",
+            "image_url": q.get("image_url") or "",
+            "options": [{"id": o.get("id"), "text": o.get("text"), "image_url": o.get("image_url", "")}
+                        for o in options],
+            "answer": None,
+        })
+    return {"questions": out, "warnings": warnings}
 
 
 async def audit(action: str, admin: str, **extra):

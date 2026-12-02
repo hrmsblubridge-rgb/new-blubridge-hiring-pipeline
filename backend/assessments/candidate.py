@@ -11,10 +11,27 @@ from datetime import timedelta
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 from pymongo.errors import DuplicateKeyError
+from bson import ObjectId
 
 from . import common as C
 
 candidate_router = APIRouter(prefix="/api/assess", tags=["AssessmentCandidate"])
+
+
+@candidate_router.get("/image/{image_id}")
+async def serve_image(image_id: str, request: Request):
+    """Serve a stored question image (persistent MongoDB storage). Images are
+    not answer keys, so this is safe for candidates to fetch."""
+    if not C.ASSESSMENTS_ENABLED:
+        raise HTTPException(404, "Not found")
+    from fastapi.responses import Response
+    db = C.get_db()
+    doc = await db.at_images.find_one({"_id": C.oid(image_id)})
+    if not doc:
+        raise HTTPException(404, "Image not found")
+    return Response(content=bytes(doc["data"]),
+                    media_type=doc.get("content_type", "image/png"),
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 # ═══════════════════════════ models ═══════════════════════════
@@ -39,6 +56,7 @@ class AnswerIn(BaseModel):
     q_id: str
     selected_option_id: Optional[str] = None
     text: Optional[str] = None
+    client_ts: Optional[float] = None   # monotonic client timestamp (out-of-order guard)
 
 
 class ActivityIn(BaseModel):
@@ -181,12 +199,20 @@ async def candidate_me(request: Request):
     cid = C.sid(camp["_id"])
     form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": C.sid(cand["_id"])})
     form_fields = await _first_round_form(db, cid)
+    part = await C.latest_participation(cid, C.sid(cand["_id"]))
+    eff_date = (part or {}).get("test_date") or cand.get("test_date")
+    today = C.ist_today_str()
+    date_state = "none"
+    if eff_date:
+        date_state = "today" if today == eff_date else ("before" if today < eff_date else "after")
     return {
         "candidate": {"id": C.sid(cand["_id"]), "name": cand.get("name"), "email": cand.get("email")},
         "campaign": {"id": cid, "name": camp.get("name"), "description": camp.get("description", ""),
                      "job_role": camp.get("job_role", ""), "general_instructions": camp.get("general_instructions", ""),
                      "form_fields": form_fields},
         "form_submitted": bool(form),
+        "test_date": eff_date, "today_ist": today, "date_state": date_state,
+        "participation_number": (part or {}).get("participation_number"),
     }
 
 
@@ -246,14 +272,22 @@ async def candidate_rounds(request: Request):
     form_fields = await _first_round_form(db, cid)
     form_ok = _form_ok(form_fields, form)
     rounds = await _published_rounds(db, cid)
+    part = await C.latest_participation(cid, candid)
+    pid = C.sid(part["_id"]) if part else None
+    eff_date = (part or {}).get("test_date") or cand.get("test_date")
+    today = C.ist_today_str()
+    date_ok = bool(eff_date) and today == eff_date
     out = []
     prev_ok = True  # first round gated only by form
     for idx, r in enumerate(rounds):
         rid = C.sid(r["_id"])
-        attempts = await db.at_attempts.find({"campaign_id": cid, "round_id": rid, "candidate_id": candid}).sort("attempt_number", -1).to_list(100)
-        latest = None
-        if attempts:
-            latest = await C.maybe_expire(attempts[0])
+        # scope attempts to the current participation (so a fresh authorized
+        # participation shows rounds as available again)
+        q = {"campaign_id": cid, "round_id": rid, "candidate_id": candid}
+        if pid:
+            q["participation_id"] = pid
+        attempts = await db.at_attempts.find(q).sort("attempt_number", -1).to_list(100)
+        latest = await C.maybe_expire(attempts[0]) if attempts else None
         retake = await db.at_retakes.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
         shortlisted = None
         active_attempt_id = None
@@ -267,6 +301,8 @@ async def candidate_rounds(request: Request):
             state = "locked"
         elif not form_ok:
             state = "needs_form"
+        elif not date_ok:
+            state = "scheduled"   # correct day has not arrived / has passed
         else:
             state = "available"
         out.append({
@@ -284,9 +320,12 @@ async def candidate_rounds(request: Request):
             "score": latest.get("score") if latest else None,
             "max_score": latest.get("max_score") if latest else None,
         })
-        # next round unlocks only if this round completed AND shortlisted
         prev_ok = bool(latest and latest.get("status") in C.TERMINAL and latest.get("shortlisted"))
-    return {"rounds": out}
+    date_state = "none"
+    if eff_date:
+        date_state = "today" if today == eff_date else ("before" if today < eff_date else "after")
+    return {"rounds": out, "test_date": eff_date, "today_ist": today, "date_state": date_state,
+            "participation_number": (part or {}).get("participation_number")}
 
 
 def _attempt_state(a: Dict[str, Any]) -> Dict[str, Any]:
@@ -311,6 +350,61 @@ def _attempt_state(a: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+async def _resolve_participation(db, camp, cand, *, is_first_round, round_id):
+    """Return (participation_doc, authz_or_None). New (uncommitted) participations
+    carry a pre-generated _id and _is_new=True; commit only after allocation."""
+    cid = C.sid(camp["_id"]); candid = C.sid(cand["_id"])
+    if not is_first_round:
+        p = await C.latest_participation(cid, candid)
+        if not p:
+            raise HTTPException(403, "Please start from the first round.")
+        return p, None
+    existing_here = await C.latest_participation(cid, candid)
+    person_count = await C.person_participation_count(cand.get("email"))
+    authz = None
+    if person_count == 0:
+        part_number = 1
+        test_date = cand.get("test_date")
+    elif existing_here:
+        authz = await db.at_authorizations.find_one(
+            {"campaign_id": cid, "candidate_id": candid, "type": "repeat_same_campaign", "consumed": False})
+        if not authz:
+            raise HTTPException(403, "You have already participated in this assessment. Another full participation needs administrator approval.")
+        part_number = existing_here.get("participation_number", 1) + 1
+        test_date = authz.get("test_date") or cand.get("test_date")
+    else:
+        authz = await db.at_authorizations.find_one(
+            {"campaign_id": cid, "candidate_id": candid, "type": "different_campaign", "consumed": False})
+        if not authz:
+            raise HTTPException(403, "You are already registered for another assessment. Participating here needs administrator approval.")
+        part_number = 1
+        test_date = authz.get("test_date") or cand.get("test_date")
+    new_p = {
+        "_id": ObjectId(), "campaign_id": cid, "candidate_id": candid,
+        "participation_number": part_number, "test_date": C.valid_date_str(test_date),
+        "status": "in_progress", "started_at": C.now_utc(), "created_at": C.now_utc(),
+        "authorization_id": C.sid(authz["_id"]) if authz else None,
+        "authorized_by": authz.get("admin") if authz else None,
+        "authorization_reason": authz.get("reason") if authz else None,
+        "_is_new": True,
+    }
+    return new_p, authz
+
+
+async def _commit_participation(db, participation, authz):
+    if participation.get("_is_new"):
+        doc = {k: v for k, v in participation.items() if k != "_is_new"}
+        try:
+            await db.at_participations.insert_one(doc)
+        except DuplicateKeyError:
+            pass
+        if authz:
+            await db.at_authorizations.update_one(
+                {"_id": authz["_id"], "consumed": False},
+                {"$set": {"consumed": True, "consumed_at": C.now_utc(),
+                          "participation_id": C.sid(participation["_id"])}})
+
+
 @candidate_router.post("/candidate/rounds/{rid}/start")
 async def start_round(rid: str, request: Request):
     db, cand, camp = await _load_ctx(request)
@@ -325,45 +419,74 @@ async def start_round(rid: str, request: Request):
     if not _form_ok(form_fields, form):
         raise HTTPException(400, "Please complete the registration form first")
 
-    # resume active attempt (idempotent)
+    # resume active attempt (idempotent) — allowed any time, finishes under its timer
     active = await db.at_attempts.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "status": "in_progress"})
     if active:
         active = await C.maybe_expire(active)
         if active.get("status") == "in_progress":
             return _attempt_state(active)
 
-    # eligibility: prior rounds must be completed+shortlisted
     rounds = await _published_rounds(db, cid)
     idx = next((i for i, r in enumerate(rounds) if C.sid(r["_id"]) == rid), None)
     if idx is None:
         raise HTTPException(404, "Round not available")
-    if idx > 0:
+    is_first_round = (idx == 0)
+
+    # A pending admin-approved retake for THIS round stays inside the existing
+    # participation (even for Round 1); otherwise resolve/create a participation.
+    retake = await db.at_retakes.find_one(
+        {"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
+    if retake:
+        participation = await C.participation_for_attempt(cid, candid, rid)
+        if not participation:
+            raise HTTPException(409, "No participation found for this retake.")
+        part_authz = None
+    else:
+        participation, part_authz = await _resolve_participation(
+            db, camp, cand, is_first_round=is_first_round, round_id=rid)
+    pid = C.sid(participation["_id"])
+
+    # round-progression eligibility (scoped to this participation; skipped for a
+    # retake of an already-reached round)
+    if idx > 0 and not retake:
         prev = rounds[idx - 1]
         prev_latest = await db.at_attempts.find_one(
-            {"campaign_id": cid, "round_id": C.sid(prev["_id"]), "candidate_id": candid},
+            {"campaign_id": cid, "round_id": C.sid(prev["_id"]), "candidate_id": candid, "participation_id": pid},
             sort=[("attempt_number", -1)])
         if not prev_latest or prev_latest.get("status") not in C.TERMINAL or not prev_latest.get("shortlisted"):
             raise HTTPException(403, "You are not eligible for this round yet")
 
-    # attempt-count enforcement (allocate BEFORE consuming the retake so a
-    # question shortage doesn't burn the authorization)
-    existing = await db.at_attempts.find({"campaign_id": cid, "round_id": rid, "candidate_id": candid}).to_list(100)
-    retake = None
-    if existing:
-        retake = await db.at_retakes.find_one(
-            {"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
-        if not retake:
-            raise HTTPException(403, "You have already attempted this round. A new attempt needs admin approval.")
-        attempt_number = retake.get("new_attempt_number") or (max(a.get("attempt_number", 1) for a in existing) + 1)
+    # per-participation attempt count for this round
+    part_existing = await db.at_attempts.find(
+        {"campaign_id": cid, "round_id": rid, "candidate_id": candid, "participation_id": pid}).to_list(100)
+    if retake:
+        attempt_number = retake.get("new_attempt_number") or ((max((a.get("attempt_number", 1) for a in part_existing), default=1)) + 1)
+    elif part_existing:
+        raise HTTPException(403, "You have already attempted this round. A new attempt needs admin approval.")
     else:
         attempt_number = 1
 
-    questions = await C.allocate_questions(rnd, cid, candid)  # may raise 409 shortage (before consuming)
+    # IST test-date gate — a round may only START on the assigned date
+    if retake and C.valid_date_str(retake.get("test_date")):
+        test_date = C.valid_date_str(retake.get("test_date"))
+    else:
+        test_date = participation.get("test_date")
+    if not test_date:
+        raise HTTPException(403, "No test date has been assigned yet. Please contact the administrator.")
+    today = C.ist_today_str()
+    if today < test_date:
+        raise HTTPException(403, f"Your assessment is scheduled for {test_date} (IST). You cannot start before this date.")
+    if today > test_date:
+        raise HTTPException(403, f"Your scheduled test date ({test_date} IST) has passed. Please contact the administrator.")
 
+    # allocate BEFORE consuming any authorization so a shortage never burns it
+    questions = await C.allocate_questions(rnd, cid, candid)  # may raise 409 shortage
+
+    await _commit_participation(db, participation, part_authz)
     if retake:
         consumed = await db.at_retakes.find_one_and_update(
             {"_id": retake["_id"], "consumed": False},
-            {"$set": {"consumed": True, "consumed_at": C.now_utc()}})
+            {"$set": {"consumed": True, "consumed_at": C.now_utc(), "participation_id": pid}})
         if not consumed:
             raise HTTPException(409, "This retake authorization was already used.")
 
@@ -371,6 +494,7 @@ async def start_round(rid: str, request: Request):
     duration = int(rnd.get("duration_minutes", 30)) * 60
     doc = {
         "campaign_id": cid, "round_id": rid, "candidate_id": candid,
+        "participation_id": pid, "participation_number": participation.get("participation_number", 1),
         "attempt_number": attempt_number, "status": "in_progress",
         "started_at": started, "deadline_at": started + timedelta(seconds=duration),
         "duration_seconds_allowed": duration,
@@ -418,6 +542,14 @@ async def save_answer(aid: str, body: AnswerIn, request: Request):
         raise HTTPException(400, "Unknown question")
     ans = {"updated_at": C.iso(C.now_utc())}
     q = next(q for q in a["questions"] if q["q_id"] == body.q_id)
+    # out-of-order / delayed save protection: ignore a save that is older than
+    # the one already stored for this question.
+    if body.client_ts is not None:
+        prev = (a.get("answers") or {}).get(body.q_id) or {}
+        prev_ts = prev.get("client_ts")
+        if prev_ts is not None and float(body.client_ts) < float(prev_ts):
+            return {"ok": True, "saved": False, "stale": True}
+        ans["client_ts"] = float(body.client_ts)
     if q["type"] == "mcq":
         if body.selected_option_id is not None:
             if body.selected_option_id not in {o["id"] for o in q.get("options", [])}:
@@ -428,6 +560,50 @@ async def save_answer(aid: str, body: AnswerIn, request: Request):
     await db.at_attempts.update_one({"_id": a["_id"], "status": "in_progress"},
                                     {"$set": {f"answers.{body.q_id}": ans, "updated_at": C.now_utc()}})
     return {"ok": True, "saved": True}
+
+
+@candidate_router.get("/candidate/attempts/{aid}/summary")
+async def attempt_summary(aid: str, request: Request):
+    """Pre-submission summary: answered / unanswered counts (no answer keys)."""
+    db, cand, camp = await _load_ctx(request)
+    a = await _get_live_attempt(db, aid, C.sid(cand["_id"]))
+    answers = a.get("answers", {}) or {}
+    items = []
+    answered = 0
+    for q in a.get("questions", []):
+        av = answers.get(q["q_id"]) or {}
+        is_ans = bool(av.get("selected_option_id") or (av.get("text") not in (None, "")))
+        if is_ans:
+            answered += 1
+        items.append({"q_id": q["q_id"], "number": q["display_order"],
+                      "category": q.get("category", ""), "answered": is_ans})
+    total = len(a.get("questions", []))
+    return {"total": total, "answered": answered, "unanswered": total - answered, "items": items}
+
+
+@candidate_router.get("/public/preview/{token}")
+async def public_preview(token: str, request: Request):
+    """Secure, tokenized read-only preview of a round. Creates no attempt,
+    stores nothing, and returns no answer keys."""
+    if not C.ASSESSMENTS_ENABLED:
+        raise HTTPException(404, "Not found")
+    payload = C.decode_preview_token(token)
+    db = C.get_db()
+    rid = payload.get("rid")
+    if not rid:
+        raise HTTPException(404, "Preview not found")
+    rnd = await db.at_rounds.find_one({"_id": C.oid(rid)})
+    if not rnd:
+        raise HTTPException(404, "Round not found")
+    data = await C.preview_questions(rnd)
+    return {
+        "preview": True,
+        "round": {"id": rid, "name": rnd.get("name"), "instructions": rnd.get("instructions", ""),
+                  "duration_minutes": rnd.get("duration_minutes"), "max_questions": rnd.get("max_questions"),
+                  "activity_enforcement": rnd.get("activity_enforcement", True),
+                  "inactivity_threshold_seconds": rnd.get("inactivity_threshold_seconds", 5)},
+        **data,
+    }
 
 
 @candidate_router.post("/candidate/attempts/{aid}/activity")
@@ -466,9 +642,36 @@ async def report_activity(aid: str, body: ActivityIn, request: Request):
         if auto:
             fa = await db.at_attempts.find_one({"_id": a["_id"]})
             fa = await C.finalize_attempt(fa, "inactive")
+            await C.log_review("inactivity_auto_submit", a["campaign_id"], candidate_id=a["candidate_id"],
+                               round_id=a["round_id"], attempt_id=aid, severity="warning",
+                               detail=f"Auto-submitted: left screen for {int(dur)}s (threshold {threshold}s).")
             return {"status": fa.get("status"), "auto_submitted": True}
         return {"status": "in_progress", "auto_submitted": False, "away_seconds": int(dur)}
     raise HTTPException(400, "Unknown event")
+
+
+async def _sync_participation(db, cid: str, candid: str, pid: Optional[str]):
+    """Mark a participation completed once its final round is terminal, or as
+    soon as a round ends not-shortlisted (candidate cannot progress)."""
+    if not pid:
+        return
+    p = await db.at_participations.find_one({"_id": C.oid(pid)})
+    if not p or p.get("status") == "completed":
+        return
+    rounds = await _published_rounds(db, cid)
+    status = "completed"
+    for r in rounds:
+        a = await db.at_attempts.find_one(
+            {"participation_id": pid, "round_id": C.sid(r["_id"])}, sort=[("attempt_number", -1)])
+        if not a or a.get("status") not in C.TERMINAL:
+            status = "in_progress"
+            break
+        if a.get("shortlisted") is False:
+            status = "completed"
+            break
+    if status == "completed":
+        await db.at_participations.update_one(
+            {"_id": p["_id"]}, {"$set": {"status": "completed", "completed_at": C.now_utc()}})
 
 
 @candidate_router.post("/candidate/attempts/{aid}/submit")
@@ -477,8 +680,10 @@ async def submit_attempt(aid: str, request: Request):
     a = await _get_live_attempt(db, aid, C.sid(cand["_id"]))
     if a.get("status") != "in_progress":
         # already finalized (e.g. timer/inactivity) — return its state
+        await _sync_participation(db, C.sid(camp["_id"]), C.sid(cand["_id"]), a.get("participation_id"))
         return {"ok": True, **(await _result(db, a))}
     fa = await C.finalize_attempt(a, "submitted")
+    await _sync_participation(db, C.sid(camp["_id"]), C.sid(cand["_id"]), fa.get("participation_id"))
     return {"ok": True, **(await _result(db, fa))}
 
 
@@ -506,6 +711,7 @@ async def round_result(rid: str, request: Request):
     if not a:
         raise HTTPException(404, "No attempt found")
     a = await C.maybe_expire(a)
+    await _sync_participation(db, cid, candid, a.get("participation_id"))
     res = await _result(db, a)
     # next round availability
     rounds = await _published_rounds(db, cid)

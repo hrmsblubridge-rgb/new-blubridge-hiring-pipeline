@@ -7,6 +7,7 @@ const API = process.env.REACT_APP_BACKEND_URL;
 const ax = axios.create({ baseURL: `${API}/api/assess/admin`, withCredentials: true });
 const err = (e, f) => toast.error(e.response?.data?.detail || f || 'Failed');
 const inpCls = 'w-full bg-[#18181b] border border-[#27272a] rounded-md px-3 py-2 text-sm text-white outline-none focus:border-indigo-500';
+const imgSrc = (u) => (!u ? '' : (u.startsWith('http') || u.startsWith('data:') ? u : `${API}${u}`));
 
 const emptyRound = () => ({
     name: '', description: '', instructions: 'Answer all questions. The timer cannot be paused.',
@@ -198,7 +199,7 @@ function QModal({ q, onSave, onClose }) {
     const uploadImg = async (e) => {
         const file = e.target.files?.[0]; if (!file) return;
         const reader = new FileReader();
-        reader.onload = async () => { try { const r = await ax.post('/upload-image', { data_url: reader.result }); up('image_url', r.data.image_url); toast.success('Image added'); } catch (er) { err(er); } };
+        reader.onload = async () => { try { const r = await ax.post('/questions/upload-image-file', { data_url: reader.result, round_id: f.round_id, question_logical_id: f.logical_id || null }); up('image_url', r.data.image_url); toast.success('Image uploaded'); } catch (er) { err(er); } };
         reader.readAsDataURL(file);
     };
     return (
@@ -213,7 +214,7 @@ function QModal({ q, onSave, onClose }) {
                 <Field label="Question Text *"><textarea className={inpCls} data-testid="q-text" rows={2} value={f.text} onChange={e => up('text', e.target.value)} /></Field>
                 <div className="mb-4"><span className="text-xs text-zinc-400 mb-1.5 block">Image (optional)</span>
                     <input type="file" accept="image/*" onChange={uploadImg} className="text-xs text-zinc-400" data-testid="q-image" />
-                    {f.image_url && <img src={f.image_url} alt="" className="max-h-28 rounded border border-zinc-800 mt-2" />}</div>
+                    {f.image_url && <img src={imgSrc(f.image_url)} alt="" className="max-h-28 rounded border border-zinc-800 mt-2" />}</div>
                 {f.type === 'mcq' ? (
                     <div className="space-y-2 mb-4">
                         <span className="text-xs text-zinc-400">Options — pick the correct one</span>
@@ -230,17 +231,45 @@ function QModal({ q, onSave, onClose }) {
 }
 
 function BulkQ({ rid, onClose }) {
+    const [mode, setMode] = useState('file');
     const [text, setText] = useState('');
-    const run = async () => {
+    const [result, setResult] = useState(null);
+    const runJson = async () => {
         let rows; try { rows = JSON.parse(text); } catch { toast.error('Invalid JSON'); return; }
         try { const r = await ax.post('/questions/bulk-import', { round_id: rid, questions: rows }); toast.success(`Imported ${r.data.created}${r.data.errors.length ? `, ${r.data.errors.length} errors` : ''}`); onClose(); } catch (e) { err(e); }
     };
+    const runFile = async (e) => {
+        const file = e.target.files?.[0]; if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+            try {
+                const r = await ax.post('/questions/bulk-upload-file', { round_id: rid, filename: file.name, content_b64: reader.result });
+                setResult(r.data);
+                toast.success(`Created ${r.data.created}, skipped ${r.data.duplicates_skipped} duplicate(s), ${r.data.errors.length} error(s)`);
+            } catch (er) { err(er); }
+        };
+        reader.readAsDataURL(file);
+    };
     return (<div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4">
-        <div className="bg-zinc-950 border border-zinc-800 rounded-lg w-full max-w-xl p-6">
-            <div className="flex justify-between mb-3"><h3 className="font-semibold">Bulk Import (JSON array)</h3><button onClick={onClose}><X size={18} /></button></div>
-            <textarea className={inpCls + ' font-mono text-xs'} rows={10} value={text} onChange={e => setText(e.target.value)} data-testid="bulk-q-text"
-                placeholder={'[{"text":"2+2?","type":"mcq","category":"Apt","options":[{"id":"a","text":"3"},{"id":"b","text":"4"}],"correct_option_id":"b"}]'} />
-            <button onClick={run} className="w-full mt-3 py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium" data-testid="bulk-q-submit">Import</button>
+        <div className="bg-zinc-950 border border-zinc-800 rounded-lg w-full max-w-xl p-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between mb-3"><h3 className="font-semibold">Bulk Import Questions</h3><button onClick={onClose}><X size={18} /></button></div>
+            <div className="flex gap-1 bg-zinc-900 border border-zinc-800 rounded-lg p-1 mb-4 w-fit">
+                <button onClick={() => setMode('file')} data-testid="bulk-mode-file" className={`px-3 py-1.5 rounded text-xs ${mode === 'file' ? 'bg-indigo-700 text-white' : 'text-zinc-400'}`}>CSV / Excel file</button>
+                <button onClick={() => setMode('json')} data-testid="bulk-mode-json" className={`px-3 py-1.5 rounded text-xs ${mode === 'json' ? 'bg-indigo-700 text-white' : 'text-zinc-400'}`}>JSON</button>
+            </div>
+            {mode === 'file' ? (<div>
+                <p className="text-xs text-zinc-500 mb-2">Columns: <code>text, type, category, option1..option6, correct_option</code> (1-based for MCQ), <code>correct_answer</code> (non-MCQ). Each row is validated; duplicates (within file and against the round) are reported and skipped.</p>
+                <input type="file" accept=".csv,.xlsx" onChange={runFile} data-testid="bulk-q-file" className="text-xs text-zinc-400" />
+                {result && <div className="mt-4 text-sm" data-testid="bulk-q-result">
+                    <div className="text-emerald-400">Created: {result.created} · Duplicates skipped: {result.duplicates_skipped} · of {result.total_rows} rows</div>
+                    {result.errors.length > 0 && <div className="mt-2 max-h-40 overflow-y-auto text-xs text-rose-300 space-y-1">{result.errors.map((e, i) => <div key={i}>Row {e.row}: {e.error}</div>)}</div>}
+                    <button onClick={onClose} className="w-full mt-3 py-2 bg-zinc-800 rounded">Done</button>
+                </div>}
+            </div>) : (<div>
+                <textarea className={inpCls + ' font-mono text-xs'} rows={10} value={text} onChange={e => setText(e.target.value)} data-testid="bulk-q-text"
+                    placeholder={'[{"text":"2+2?","type":"mcq","category":"Apt","options":[{"id":"a","text":"3"},{"id":"b","text":"4"}],"correct_option_id":"b"}]'} />
+                <button onClick={runJson} className="w-full mt-3 py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium" data-testid="bulk-q-submit">Import</button>
+            </div>)}
         </div></div>);
 }
 
@@ -282,21 +311,31 @@ function ResultPages({ f, up }) {
 }
 
 function RoundPreview({ rid, f }) {
-    const [qs, setQs] = useState([]);
-    useEffect(() => { ax.get('/questions', { params: { round_id: rid } }).then(r => setQs(r.data.questions || [])).catch(() => {}); }, [rid]);
+    const [data, setData] = useState(null);
+    const [link, setLink] = useState('');
+    const load = useCallback(() => { ax.get(`/rounds/${rid}/preview`).then(r => setData(r.data)).catch(() => {}); }, [rid]);
+    useEffect(() => { load(); }, [load]);
+    const makeLink = async () => { try { const r = await ax.post(`/rounds/${rid}/preview-link`); setLink(r.data.url); navigator.clipboard?.writeText(r.data.url); toast.success('Secure preview link copied'); } catch (e) { err(e); } };
+    const qs = data?.questions || [];
     return (
         <div data-testid="round-preview">
-            <div className="bg-amber-900/20 border border-amber-800 rounded p-3 text-xs text-amber-200 mb-4 flex gap-2"><Eye size={16} /> Admin preview — no attempt or result is created.</div>
+            <div className="flex items-center gap-2 mb-4">
+                <div className="bg-amber-900/20 border border-amber-800 rounded p-3 text-xs text-amber-200 flex gap-2 flex-1"><Eye size={16} /> Admin preview — a fresh random sample; no attempt or result is created.</div>
+                <button onClick={load} className="text-xs px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded">Reshuffle</button>
+                <button onClick={makeLink} data-testid="copy-preview-link" className="text-xs px-3 py-2 bg-indigo-700 hover:bg-indigo-600 rounded">Secure Link</button>
+            </div>
+            {link && <div className="text-xs text-indigo-300 break-all bg-zinc-900 border border-zinc-800 rounded p-2 mb-4" data-testid="preview-link">{link}</div>}
+            {(data?.warnings || []).length > 0 && <div className="bg-rose-900/20 border border-rose-800 rounded p-3 text-xs text-rose-200 mb-4">Shortage: {data.warnings.join('; ')}</div>}
             <div className="bg-zinc-900 border border-zinc-800 rounded-lg p-5">
-                <p className="text-xs text-zinc-500">Candidates get {f.max_questions} randomly-selected question(s) from {qs.length} in the bank · {f.duration_minutes} min · pass ≥ {f.shortlist_threshold}.</p>
+                <p className="text-xs text-zinc-500">Candidates get {f.max_questions} question(s) · {f.duration_minutes} min · pass ≥ {f.shortlist_threshold}.</p>
                 {f.activity_enforcement && <p className="text-xs text-amber-400 mt-2">Screen-activity rule: leaving the tab &gt; {f.inactivity_threshold_seconds}s auto-submits.</p>}
                 <div className="mt-4 space-y-3">
-                    {qs.slice(0, 5).map((q, i) => (<div key={q.id} className="border-t border-zinc-800 pt-3">
-                        <p className="text-sm">{i + 1}. {q.text} <span className="text-xs text-zinc-500">[{q.category}]</span></p>
-                        {q.image_url && <img src={q.image_url} alt="" className="max-h-24 rounded mt-2" />}
+                    {qs.map((q, i) => (<div key={q.q_id} className="border-t border-zinc-800 pt-3">
+                        <p className="text-sm">{q.number}. {q.text} <span className="text-xs text-zinc-500">[{q.category}]</span></p>
+                        {q.image_url && <img src={imgSrc(q.image_url)} alt="" className="max-h-24 rounded mt-2" />}
                         {q.type === 'mcq' ? <div className="text-xs text-zinc-400 mt-1">{q.options.map(o => `${o.id}) ${o.text}`).join('   ')}</div> : <div className="text-xs text-zinc-600 mt-1">[typed answer]</div>}
                     </div>))}
-                    {qs.length > 5 && <p className="text-xs text-zinc-600">…and {qs.length - 5} more.</p>}
+                    {qs.length === 0 && <p className="text-xs text-zinc-600 mt-2">No questions available for this configuration yet.</p>}
                 </div>
             </div>
         </div>
