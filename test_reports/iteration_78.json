@@ -1,0 +1,30 @@
+{
+  "summary": "Frontend-only retest of the 4 iteration_77 fixes on /assessments (admin 'Admin User', campaign CB_Camp_1796312435). ALL 4 FIXES VERIFIED in the UI. (1) Results reason filter: Submitted -> 3 rows (Alpha/Bravo/Charlie), Time expired -> 2 rows (Alpha/Bravo), Inactivity -> 0, Any reason -> 3. (2) Answers export: with search 'alpha' + reason Submitted, the opened request URL is /api/assess/admin/campaigns/6b118d8ccb4ce3da03236ed4/export/answers.csv?q=alpha&submission_reason=SUBMITTED. (3) Stale-response guard + loading: results-loading appeared on every filter change; outcome=Shortlisted -> 1 (Alpha), stable after a further 2s; search 'bravo' -> only Bravo; Clear Filters -> 3, stable; a rapid sequence of 5 changes 500ms apart ending in search 'charlie' settled correctly to Charlie only. Candidate List: cand-loading visible; typing 'bravo' at 60ms per key fired only 1 debounced request (plus 1 for the status change); bravo+completed -> Bravo only; cand-clear-filters reset the list to 3 and emptied the search. (4) Authorize: authz-target-campaign is hidden for the default type and appears for 'Participate in a different campaign'; it lists 14 other campaigns and leaves out the current one. Submitting without a target gives the toast 'Select the target campaign'. Submitting with an unassigned target (CB_Camp_1796314599) gives the toast 'Candidate is not assigned to that campaign yet — add them to it first...'.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Results export", "issues": ["window.open to the CSV leaves a blank new tab while the download runs. This is cosmetic. Consider an anchor download or fetch+blob instead."]}
+    ]
+  },
+  "passed_scenarios": [
+    "Reason filter: Submitted, Time expired, Inactivity and Any reason all return correct rows",
+    "Outcome, search and clear filters on Results settle correctly and stay stable; results-loading shows",
+    "Rapid filter changes do not show stale data",
+    "export-answers URL carries the active q and submission_reason params",
+    "Candidate search is debounced, the status filter works, cand-loading shows, cand-clear-filters resets",
+    "Authorize different_campaign: target selector shown and the current campaign left out; no-target toast; unassigned toast"
+  ],
+  "test_report_links": [],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "AssessmentsHub.js is 588 lines and getting close to the 700-line limit. Consider splitting the Results and Candidates components into their own files."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "not tested (frontend only)", "frontend": "100% (4/4 fixes)"},
+  "seed_data_creation": "None. The Authorize attempts were rejected by the toasts, so no authorization records were created.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Campaign CB_Camp_1796312435 (id 6b118d8ccb4ce3da03236ed4) has 3 participations: Alpha (shortlisted, admin decision), Bravo, Charlie. Alpha and Bravo have TIME_EXPIRED R2 attempts. All iteration_77 issues are now resolved."
+}
