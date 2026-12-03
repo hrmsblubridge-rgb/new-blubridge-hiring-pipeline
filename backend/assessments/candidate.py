@@ -346,11 +346,13 @@ async def candidate_rounds(request: Request):
         retake = await db.at_retakes.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
         shortlisted = None
         active_attempt_id = None
+        eff_decision = None
         if latest and latest.get("status") == "in_progress":
             state = "in_progress"
             active_attempt_id = C.sid(latest["_id"])
         elif latest and latest.get("status") in C.TERMINAL:
-            shortlisted = latest.get("shortlisted")
+            eff_decision = await C.effective_decision(pid, rid, latest.get("shortlisted"))
+            shortlisted = (eff_decision == "shortlisted") if eff_decision else None
             state = "retake_available" if retake else "completed"
         elif idx > 0 and not prev_ok:
             state = "locked"
@@ -375,7 +377,7 @@ async def candidate_rounds(request: Request):
             "score": latest.get("score") if latest else None,
             "max_score": latest.get("max_score") if latest else None,
         })
-        prev_ok = bool(latest and latest.get("status") in C.TERMINAL and latest.get("shortlisted"))
+        prev_ok = bool(latest and latest.get("status") in C.TERMINAL and eff_decision == "shortlisted")
     date_state = "none"
     if eff_date:
         date_state = "today" if today == eff_date else ("before" if today < eff_date else "after")
@@ -502,13 +504,18 @@ async def start_round(rid: str, request: Request):
     pid = C.sid(participation["_id"])
 
     # round-progression eligibility (scoped to this participation; skipped for a
-    # retake of an already-reached round)
+    # retake of an already-reached round). Uses the EFFECTIVE decision — an Admin
+    # manual shortlist/reject override governs eligibility over the automatic result.
     if idx > 0 and not retake:
         prev = rounds[idx - 1]
+        prev_rid = C.sid(prev["_id"])
         prev_latest = await db.at_attempts.find_one(
-            {"campaign_id": cid, "round_id": C.sid(prev["_id"]), "candidate_id": candid, "participation_id": pid},
+            {"campaign_id": cid, "round_id": prev_rid, "candidate_id": candid, "participation_id": pid},
             sort=[("attempt_number", -1)])
-        if not prev_latest or prev_latest.get("status") not in C.TERMINAL or not prev_latest.get("shortlisted"):
+        if not prev_latest or prev_latest.get("status") not in C.TERMINAL:
+            raise HTTPException(403, "You are not eligible for this round yet")
+        eff = await C.effective_decision(pid, prev_rid, prev_latest.get("shortlisted"))
+        if eff != "shortlisted":
             raise HTTPException(403, "You are not eligible for this round yet")
 
     # per-participation attempt count for this round

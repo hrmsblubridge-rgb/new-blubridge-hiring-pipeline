@@ -169,6 +169,8 @@ function CandidatesTab() {
     const [page, setPage] = useState(1);
     const [q, setQ] = useState('');
     const [statusF, setStatusF] = useState('');
+    const [dateFrom, setDateFrom] = useState('');
+    const [dateTo, setDateTo] = useState('');
     const [rounds, setRounds] = useState([]);
     const [add, setAdd] = useState(false);
     const [bulk, setBulk] = useState(false);
@@ -181,14 +183,14 @@ function CandidatesTab() {
         if (!cid) { setList([]); return; }
         try {
             const [c, det] = await Promise.all([
-                ax.get(`/campaigns/${cid}/candidates`, { params: { q, status: statusF, page, page_size: pageSize } }),
+                ax.get(`/campaigns/${cid}/candidates`, { params: { q, status: statusF, date_from: dateFrom, date_to: dateTo, page, page_size: pageSize } }),
                 ax.get(`/campaigns/${cid}`)]);
             setList(c.data.candidates || []); setTotal(c.data.total || 0);
             setMethod(det.data.login_method); setRounds(det.data.rounds || []);
         } catch (e) { err(e); }
-    }, [cid, q, statusF, page]);
+    }, [cid, q, statusF, dateFrom, dateTo, page]);
     useEffect(() => { load(); }, [load]);
-    useEffect(() => { setPage(1); }, [cid, q, statusF]);
+    useEffect(() => { setPage(1); }, [cid, q, statusF, dateFrom, dateTo]);
     const reissue = async (id) => { try { const r = await ax.post(`/candidates/${id}/reissue-password`); setCred(r.data.temp_password); } catch (e) { err(e); } };
     const setDate = async (id, test_date) => { if (!test_date) return; try { await ax.post(`/candidates/${id}/test-date`, { test_date }); toast.success('Test date saved'); load(); } catch (e) { err(e); } };
     const archive = async (id) => { try { await ax.post(`/candidates/${id}/archive`); toast.success('Archived (history preserved)'); load(); } catch (e) { err(e); } };
@@ -204,6 +206,9 @@ function CandidatesTab() {
                 <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone" value={q} data-testid="cand-search" onChange={e => setQ(e.target.value)} /></div>
                 <select className={inp.replace('w-full', '') + ' w-44'} value={statusF} data-testid="cand-status-filter" onChange={e => setStatusF(e.target.value)}>
                     <option value="">All candidates</option><option value="attended">Attended</option><option value="not_attended">Not attended</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select>
+                <label className="text-xs text-zinc-500 flex items-center gap-1">From <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateFrom} data-testid="cand-date-from" onChange={e => setDateFrom(e.target.value)} /></label>
+                <label className="text-xs text-zinc-500 flex items-center gap-1">To <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateTo} data-testid="cand-date-to" onChange={e => setDateTo(e.target.value)} /></label>
+                {(q || statusF || dateFrom || dateTo) && <button onClick={() => { setQ(''); setStatusF(''); setDateFrom(''); setDateTo(''); }} data-testid="cand-clear-filters" className="text-xs px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded">Clear Filters</button>}
                 <span className="text-xs text-zinc-500 ml-auto">{total} candidate(s)</span>
             </div>}
             {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to manage its candidates.</div> :
@@ -237,13 +242,21 @@ function CandidatesTab() {
 }
 
 function AddCandidate({ cid, onClose, onCred }) {
-    const [f, setF] = useState({ name: '', email: '', phone: '', job_role: '', test_date: '', use_phone_as_password: true, password: '' });
+    const [f, setF] = useState({ campaign_id: cid || '', name: '', email: '', phone: '', job_role: '', test_date: '', use_phone_as_password: true, password: '' });
+    const [campaigns, setCampaigns] = useState([]);
+    useEffect(() => { ax.get('/campaigns').then(r => setCampaigns(r.data.campaigns || [])).catch(() => {}); }, []);
     const save = async () => {
+        if (!f.campaign_id) { toast.error('Select a test campaign'); return; }
         if (!f.name || !f.email || !f.phone || !f.test_date) { toast.error('Name, email, phone and test date are required'); return; }
         if (f.use_phone_as_password === false && !f.password) { toast.error('A separate password is required when "Use phone as password" is No'); return; }
-        try { const r = await ax.post(`/campaigns/${cid}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); }
+        try { const r = await ax.post(`/campaigns/${f.campaign_id}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); }
     };
     return (<Modal title="Add Candidate" onClose={onClose}>
+        <Field label="Test Campaign *">
+            <select className={inp} data-testid="add-cand-campaign" value={f.campaign_id} onChange={e => setF({ ...f, campaign_id: e.target.value })}>
+                <option value="">Select campaign…</option>
+                {campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select></Field>
         <Field label="Candidate Name *"><input className={inp} data-testid="cand-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
         <Field label="Email Address *"><input className={inp} data-testid="cand-email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
         <Field label="Registered Phone Number *"><input className={inp} data-testid="cand-phone" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
@@ -358,76 +371,177 @@ function ResultsTab() {
 
 function Consolidated({ cid }) {
     const [data, setData] = useState({ rounds: [], rows: [], total: 0 });
-    const [qInput, setQInput] = useState(''); const [q, setQ] = useState(''); const [outcome, setOutcome] = useState('');
+    const [qInput, setQInput] = useState(''); const [q, setQ] = useState('');
+    const [outcome, setOutcome] = useState(''); const [attended, setAttended] = useState('');
+    const [dateFrom, setDateFrom] = useState(''); const [dateTo, setDateTo] = useState('');
+    const [roundId, setRoundId] = useState(''); const [shortlisted, setShortlisted] = useState('');
+    const [subReason, setSubReason] = useState('');
     const [sortBy, setSortBy] = useState('candidate_name'); const [sortDir, setSortDir] = useState('asc');
     const [page, setPage] = useState(1); const pageSize = 25;
     const [detail, setDetail] = useState(null);
     useEffect(() => { const t = setTimeout(() => { setPage(1); setQ(qInput); }, 350); return () => clearTimeout(t); }, [qInput]);
+    useEffect(() => { setPage(1); }, [outcome, attended, dateFrom, dateTo, roundId, shortlisted, subReason]);
+    const params = { q, outcome, attended, date_from: dateFrom, date_to: dateTo, round_id: roundId, shortlisted, submission_reason: subReason };
     const load = useCallback(async () => {
-        try { const r = await ax.get(`/campaigns/${cid}/results-consolidated`, { params: { q, outcome, sort_by: sortBy, sort_dir: sortDir, page, page_size: pageSize } }); setData(r.data); } catch (e) { err(e); }
-    }, [cid, q, outcome, sortBy, sortDir, page]);
+        try { const r = await ax.get(`/campaigns/${cid}/results-consolidated`, { params: { ...params, sort_by: sortBy, sort_dir: sortDir, page, page_size: pageSize } }); setData(r.data); } catch (e) { err(e); }
+    }, [cid, q, outcome, attended, dateFrom, dateTo, roundId, shortlisted, subReason, sortBy, sortDir, page]); // eslint-disable-line
     useEffect(() => { load(); }, [load]);
-    const dl = (path) => window.open(`${API}/api/assess/admin/campaigns/${cid}/export/${path}`, '_blank');
+    const dl = (path) => { const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString(); window.open(`${API}/api/assess/admin/campaigns/${cid}/export/${path}${qs ? '?' + qs : ''}`, '_blank'); };
     const sort = (k) => { if (sortBy === k) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortBy(k); setSortDir('asc'); } };
+    const clearAll = () => { setQInput(''); setQ(''); setOutcome(''); setAttended(''); setDateFrom(''); setDateTo(''); setRoundId(''); setShortlisted(''); setSubReason(''); };
+    const hasF = q || outcome || attended || dateFrom || dateTo || roundId || shortlisted || subReason;
     const pages = Math.max(1, Math.ceil(data.total / pageSize));
+    const REASONS = [['', 'Any reason'], ['submitted', 'Submitted'], ['auto_submitted_time', 'Time expired'], ['auto_submitted_inactive', 'Inactivity']];
+    const selCls = inp.replace('w-full', '') + ' w-40';
     return (
         <div>
+            <div className="flex gap-2 mb-3 flex-wrap items-center" data-testid="results-filter-toolbar">
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone" value={qInput} data-testid="results-search" onChange={e => setQInput(e.target.value)} /></div>
+                <select className={selCls} value={outcome} data-testid="results-outcome-filter" onChange={e => setOutcome(e.target.value)}>
+                    <option value="">All outcomes</option><option value="shortlisted">Shortlisted</option><option value="completed">Completed</option><option value="rejected">Rejected</option><option value="in_progress">In progress</option><option value="not_started">Not started</option></select>
+                <select className={selCls} value={attended} data-testid="results-status-filter" onChange={e => setAttended(e.target.value)}>
+                    <option value="">Any status</option><option value="attended">Attended</option><option value="not_attended">Not attended</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select>
+                <select className={selCls} value={roundId} data-testid="results-round-filter" onChange={e => setRoundId(e.target.value)}>
+                    <option value="">All rounds</option>{data.rounds.map(rd => <option key={rd.id} value={rd.id}>{rd.name}</option>)}</select>
+                <select className={selCls} value={shortlisted} data-testid="results-shortlist-filter" onChange={e => setShortlisted(e.target.value)}>
+                    <option value="">Any decision</option><option value="true">Shortlisted</option><option value="false">Rejected</option></select>
+                <select className={selCls} value={subReason} data-testid="results-reason-filter" onChange={e => setSubReason(e.target.value)}>
+                    {REASONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
+                <label className="text-xs text-zinc-500 flex items-center gap-1">From <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateFrom} data-testid="results-date-from" onChange={e => setDateFrom(e.target.value)} /></label>
+                <label className="text-xs text-zinc-500 flex items-center gap-1">To <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateTo} data-testid="results-date-to" onChange={e => setDateTo(e.target.value)} /></label>
+                {hasF && <button onClick={clearAll} data-testid="results-clear-filters" className="text-xs px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded">Clear Filters</button>}
+            </div>
             <div className="flex gap-2 mb-4 flex-wrap items-center">
-                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp + ' pl-8 w-56'} placeholder="Search name / email" value={qInput} data-testid="results-search" onChange={e => setQInput(e.target.value)} /></div>
-                <select className={inp.replace('w-full', 'w-44')} value={outcome} data-testid="results-outcome-filter" onChange={e => { setPage(1); setOutcome(e.target.value); }}>
-                    <option value="">All outcomes</option><option value="shortlisted">Shortlisted</option><option value="completed">Completed</option><option value="rejected">Rejected</option><option value="in_progress">In progress</option></select>
+                <span className="text-xs text-zinc-500">{data.total} participation(s)</span>
                 <div className="ml-auto flex gap-2">
                     <button onClick={() => dl('consolidated.xlsx')} data-testid="export-xlsx" className="flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-600 rounded text-sm"><DownloadSimple size={15} /> Consolidated XLSX</button>
                     <button onClick={() => dl('consolidated.csv')} data-testid="export-consolidated-csv" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> CSV</button>
                     <button onClick={() => dl('answers.csv')} data-testid="export-answers" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> Answers</button>
                 </div>
             </div>
-            {data.rows.length === 0 ? <div className="text-center py-16 text-zinc-600">No participations yet.</div> : (
+            {data.rows.length === 0 ? <div className="text-center py-16 text-zinc-600" data-testid="results-empty">No participations match these filters.</div> : (
                 <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="consolidated-table">
                     <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800">
                         <th className="py-2 pr-3 cursor-pointer" onClick={() => sort('candidate_name')}>Candidate</th>
                         <th className="pr-3 cursor-pointer" onClick={() => sort('participation_number')}>Part.</th>
                         <th className="pr-3 cursor-pointer" onClick={() => sort('test_date')}>Test Date</th>
                         {data.rounds.map(rd => <th key={rd.id} className="pr-3">{rd.name}</th>)}
-                        <th className="pr-3 cursor-pointer" onClick={() => sort('outcome')}>Outcome</th><th></th></tr></thead>
+                        <th className="pr-3 cursor-pointer" onClick={() => sort('outcome')}>Final Decision</th><th></th></tr></thead>
                     <tbody>{data.rows.map(r => (<tr key={r.participation_id} className="border-b border-zinc-900" data-testid={`crow-${r.participation_id}`}>
                         <td className="py-2.5 pr-3"><div>{r.candidate_name}</div><div className="text-xs text-zinc-500">{r.candidate_email}</div></td>
                         <td className="pr-3">#{r.participation_number}</td>
                         <td className="pr-3 text-xs text-zinc-400">{r.test_date || '—'}</td>
-                        {data.rounds.map(rd => { const cell = (r.rounds || {})[rd.id]; return (<td key={rd.id} className="pr-3 text-xs">{cell ? <span><b className="text-zinc-200">{cell.score}/{cell.max_score}</b> {cell.shortlisted === true ? <span className="text-emerald-400">✓</span> : cell.shortlisted === false ? <span className="text-rose-400">✗</span> : ''}</span> : <span className="text-zinc-600">—</span>}</td>); })}
-                        <td className={`pr-3 text-xs font-medium ${OUTCOME[r.final_outcome] || ''}`}>{r.final_outcome}</td>
-                        <td className="text-right"><button onClick={() => setDetail(r)} data-testid={`detail-${r.participation_id}`} className="text-xs text-indigo-400">Details</button></td></tr>))}</tbody>
+                        {data.rounds.map(rd => { const cell = (r.rounds || {})[rd.id]; return (<td key={rd.id} className="pr-3 text-xs">{cell ? <span><b className="text-zinc-200">{cell.score}/{cell.max_score}</b> {cell.final_decision === 'shortlisted' ? <span className="text-emerald-400">✓</span> : cell.final_decision === 'rejected' ? <span className="text-rose-400">✗</span> : ''}{cell.overridden && <span className="ml-1 text-[9px] text-amber-400" title={cell.decision_reason || ''}>⚑</span>}</span> : <span className="text-zinc-600">—</span>}</td>); })}
+                        <td className={`pr-3 text-xs font-medium ${OUTCOME[r.final_outcome] || ''}`}>{r.final_outcome}{r.has_override && <span className="ml-1 text-[9px] text-amber-400 font-semibold" data-testid={`override-badge-${r.participation_id}`}>· Admin Decision</span>}</td>
+                        <td className="text-right"><button onClick={() => setDetail(r)} data-testid={`full-result-${r.participation_id}`} className="text-xs px-2.5 py-1 bg-indigo-700 hover:bg-indigo-600 rounded text-white">View Full Result</button></td></tr>))}</tbody>
                 </table></div>)}
             {pages > 1 && <div className="flex items-center gap-3 justify-end mt-4 text-sm">
                 <button disabled={page <= 1} onClick={() => setPage(p => p - 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Prev</button>
                 <span className="text-zinc-500">Page {page} / {pages}</span>
                 <button disabled={page >= pages} onClick={() => setPage(p => p + 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Next</button></div>}
-            {detail && <ParticipationDetail row={detail} rounds={data.rounds} onClose={() => setDetail(null)} />}
+            {detail && <FullResult cid={cid} row={detail} onClose={() => { setDetail(null); load(); }} />}
         </div>
     );
 }
 
-function ParticipationDetail({ row, rounds, onClose }) {
-    const [attempt, setAttempt] = useState(null);
-    const openAttempt = async (id) => { try { const r = await ax.get(`/attempts/${id}`); setAttempt(r.data); } catch (e) { err(e); } };
-    return (<Modal title={`${row.candidate_name} · Participation #${row.participation_number}`} onClose={onClose} wide>
-        <div className="text-xs text-zinc-400 grid grid-cols-2 gap-2 mb-4">
-            <span>Email: <b className="text-zinc-200">{row.candidate_email}</b></span>
-            <span>Test Date: <b className="text-zinc-200">{row.test_date || '—'}</b></span>
-            <span>Started: {row.started_at || '—'}</span>
-            <span>Outcome: <b className={OUTCOME[row.final_outcome]}>{row.final_outcome}</b></span>
-            {row.authorized_by && <span className="col-span-2 text-amber-300">Authorized by {row.authorized_by}: {row.authorization_reason}</span>}
+function DecisionBox({ cid, candId, pid, round, onDone }) {
+    const [open, setOpen] = useState(false);
+    const [decision, setDecision] = useState('shortlisted');
+    const [reason, setReason] = useState('');
+    const [busy, setBusy] = useState(false);
+    const submit = async () => {
+        if (!reason.trim()) { toast.error('A reason is required'); return; }
+        setBusy(true);
+        try {
+            const r = await ax.post('/decisions', { campaign_id: cid, candidate_id: candId, participation_id: pid, round_id: round.round_id, decision, reason });
+            toast.success(`Final decision: ${decision}`);
+            if (r.data.progression_conflict) toast.message('Note: a later round was already attempted — flagged for review.');
+            setOpen(false); setReason(''); onDone();
+        } catch (e) { err(e); } finally { setBusy(false); }
+    };
+    const hist = round.decision_history || [];
+    return (<div className="mt-2 border-t border-zinc-800 pt-2">
+        <div className="flex items-center gap-3 flex-wrap text-xs">
+            <span className="text-zinc-500">Automatic: <b className={round.automatic_result === 'shortlisted' ? 'text-emerald-400' : round.automatic_result === 'rejected' ? 'text-rose-400' : 'text-zinc-400'}>{round.automatic_result || 'pending'}</b></span>
+            <span className="text-zinc-500">Final: <b className={round.final_decision === 'shortlisted' ? 'text-emerald-400' : round.final_decision === 'rejected' ? 'text-rose-400' : 'text-zinc-400'} data-testid={`final-decision-${round.round_id}`}>{round.final_decision || 'pending'}</b>{round.overridden && <span className="ml-1 text-amber-400">(Admin override)</span>}</span>
+            {!open && <button onClick={() => setOpen(true)} data-testid={`decide-${round.round_id}`} className="ml-auto text-xs px-2.5 py-1 bg-amber-600 hover:bg-amber-500 rounded text-white inline-flex items-center gap-1"><ShieldCheck size={12} /> Change Final Decision</button>}
         </div>
-        <div className="space-y-3" data-testid="participation-rounds">
-            {rounds.map(rd => { const cell = (row.rounds || {})[rd.id]; const hist = (row.history || {})[rd.id] || []; return (
-                <div key={rd.id} className="bg-zinc-900 border border-zinc-800 rounded-lg p-3">
-                    <div className="flex items-center gap-2"><span className="font-medium text-sm">{rd.name}</span>
-                        {cell ? <span className="text-xs text-zinc-400">{cell.score}/{cell.max_score} ({cell.percentage}%) · {cell.status} · {cell.shortlisted === true ? 'Shortlisted' : cell.shortlisted === false ? 'Not shortlisted' : 'Pending'}</span> : <span className="text-xs text-zinc-600">Not attempted</span>}
-                        {cell && <button onClick={() => openAttempt(cell.attempt_id)} className="ml-auto text-xs text-indigo-400">Review latest</button>}</div>
-                    {hist.length > 1 && <div className="mt-2 text-xs text-zinc-500">History: {hist.map((h, i) => <button key={i} onClick={() => openAttempt(h.attempt_id)} className="underline mr-2">#{h.attempt_number} ({h.score}/{h.max_score})</button>)}</div>}
-                </div>); })}
+        {open && <div className="mt-2 bg-zinc-900 border border-amber-800 rounded p-3">
+            <p className="text-[11px] text-zinc-500 mb-2">This changes only the recruitment decision — the automatic score is never altered. A reason is mandatory and the change is audited.</p>
+            <div className="flex gap-2 mb-2">
+                <select className={inp.replace('w-full', '') + ' w-44'} value={decision} data-testid={`decision-select-${round.round_id}`} onChange={e => setDecision(e.target.value)}>
+                    <option value="shortlisted">Shortlist Candidate</option><option value="rejected">Reject Candidate</option></select>
+            </div>
+            <textarea className={inp} rows={2} placeholder="Mandatory reason…" value={reason} data-testid={`decision-reason-${round.round_id}`} onChange={e => setReason(e.target.value)} />
+            <div className="flex gap-2 mt-2">
+                <button onClick={submit} disabled={busy} data-testid={`decision-submit-${round.round_id}`} className="text-xs px-3 py-1.5 bg-amber-600 hover:bg-amber-500 rounded text-white">{busy ? 'Saving…' : 'Confirm Decision'}</button>
+                <button onClick={() => setOpen(false)} className="text-xs px-3 py-1.5 bg-zinc-800 rounded">Cancel</button>
+            </div>
+        </div>}
+        {hist.length > 0 && <div className="mt-2 text-[11px] text-zinc-500" data-testid={`decision-history-${round.round_id}`}>
+            <span className="text-zinc-400">Decision history:</span>
+            {hist.map((h, i) => <div key={i} className="ml-2">· {h.created_at} — <b className="text-zinc-300">{h.decision}</b> by {h.admin} (was {h.previous_effective || 'auto'}): {h.reason}</div>)}
+        </div>}
+    </div>);
+}
+
+function AttemptBlock({ a }) {
+    const [show, setShow] = useState(false);
+    return (<div className="mt-2 bg-zinc-950 border border-zinc-800 rounded p-2.5" data-testid={`attempt-${a.attempt_id}`}>
+        <div className="flex items-center gap-3 flex-wrap text-xs">
+            <span className="font-medium text-zinc-200">Attempt #{a.attempt_number}</span>
+            <span className="text-zinc-500">{a.status}</span>
+            <span className="text-zinc-400">{a.score}/{a.max_score} ({a.percentage}%)</span>
+            <span className="text-emerald-400">✓{a.correct}</span><span className="text-rose-400">✗{a.incorrect}</span><span className="text-zinc-500">∅{a.unanswered}</span>
+            <span className="text-zinc-500">{a.started_at} → {a.submitted_at || '—'}</span>
+            <span className="text-zinc-500">{a.time_taken_sec != null ? `${a.time_taken_sec}s` : '—'} taken · {a.remaining_sec != null ? `${a.remaining_sec}s` : '—'} left</span>
+            {a.submission_reason && <span className="text-zinc-500">· {a.submission_reason}</span>}
+            <button onClick={() => setShow(s => !s)} className="ml-auto text-indigo-400">{show ? 'Hide' : 'Review'} answers</button>
         </div>
-        {attempt && <AttemptDetail a={attempt} onClose={() => setAttempt(null)} />}
+        {a.retake_authorization && <div className="text-[11px] text-amber-300 mt-1">Retake authorized by {a.retake_authorization.admin}: {a.retake_authorization.reason}</div>}
+        {a.incidents?.length > 0 && <div className="mt-1 text-[11px] text-amber-200">Activity: {a.incidents.map((i, k) => `${i.event_type} (${i.duration_seconds}s→${i.outcome})`).join(', ')}</div>}
+        {show && <div className="mt-2 space-y-1.5" data-testid={`attempt-questions-${a.attempt_id}`}>{a.questions.map(qq => (<div key={qq.q_id} className="bg-zinc-900 border border-zinc-800 rounded p-2 text-xs">
+            <div className="flex gap-2"><span className="text-zinc-500">{qq.number}.</span><span className="flex-1">{qq.text}{qq.category ? <span className="ml-2 text-[10px] text-zinc-600">[{qq.category}]</span> : ''}</span><span className={`font-semibold ${qq.awarded ? 'text-emerald-400' : 'text-rose-400'}`}>{qq.awarded}/1</span></div>
+            {qq.image_url && <img src={qq.image_url.startsWith('http') ? qq.image_url : `${API}${qq.image_url}`} alt="" className="mt-1 max-h-28 rounded border border-zinc-800" />}
+            <div className="text-zinc-500 mt-1 ml-5">{qq.type === 'mcq' ? <>Candidate: {qq.candidate_selected_option_id || '—'} · Correct: {qq.correct_option_id}</> : <>Candidate: "{qq.candidate_text ?? '—'}" · Correct: "{qq.correct_answer}"</>}</div>
+        </div>))}</div>}
+    </div>);
+}
+
+function FullResult({ cid, row, onClose }) {
+    const [d, setD] = useState(null);
+    const [authz, setAuthz] = useState(false);
+    const load = useCallback(async () => {
+        try { const r = await ax.get(`/campaigns/${cid}/full-result`, { params: { candidate_id: row.candidate_id, participation_number: row.participation_number } }); setD(r.data); } catch (e) { err(e); }
+    }, [cid, row]); // eslint-disable-line
+    useEffect(() => { load(); }, [load]);
+    if (!d) return (<Modal title="Full Result" onClose={onClose} wide><div className="py-10 text-center text-zinc-500" data-testid="full-result-loading">Loading…</div></Modal>);
+    const authRounds = (d.rounds || []).map(r => ({ id: r.round_id, name: r.round_name }));
+    return (<Modal title={`Full Result · ${d.candidate.name} · Participation #${d.participation_number}`} onClose={onClose} wide>
+        <div className="text-xs text-zinc-400 grid grid-cols-2 gap-2 mb-4" data-testid="full-result-header">
+            <span>Email: <b className="text-zinc-200">{d.candidate.email}</b></span>
+            <span>Phone: <b className="text-zinc-200">{d.candidate.phone || '—'}</b></span>
+            <span>Campaign: <b className="text-zinc-200">{d.campaign.name}</b></span>
+            <span>Test Date (IST): <b className="text-zinc-200">{d.test_date || '—'}</b></span>
+            <span>Started: {d.started_at || '—'}</span>
+            <span>Outcome: <b className={OUTCOME[d.final_outcome]}>{d.final_outcome}</b></span>
+            {d.authorized_by && <span className="col-span-2 text-amber-300">Authorized by {d.authorized_by}: {d.authorization_reason}</span>}
+        </div>
+        <div className="flex justify-end mb-3">
+            <button onClick={() => setAuthz(true)} data-testid="full-allow-retake" className="text-xs px-3 py-1.5 bg-amber-600 hover:bg-amber-500 rounded text-white inline-flex items-center gap-1"><ShieldCheck size={13} /> Allow Another Test / Retake</button>
+        </div>
+        <div className="space-y-3" data-testid="full-result-rounds">
+            {d.rounds.map(rd => (
+                <div key={rd.round_id} className="bg-zinc-900 border border-zinc-800 rounded-lg p-3" data-testid={`fr-round-${rd.round_id}`}>
+                    <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-medium text-sm">{rd.round_number}. {rd.round_name}</span>
+                        <span className="text-xs text-zinc-500">{rd.status} · {rd.duration_minutes}min · cutoff {rd.shortlist_threshold}</span>
+                    </div>
+                    {rd.attempts.length === 0 ? <div className="text-xs text-zinc-600 mt-1">Not attempted</div> : rd.attempts.map(a => <AttemptBlock key={a.attempt_id} a={a} />)}
+                    <DecisionBox cid={cid} candId={d.candidate.id} pid={d.participation_id} round={rd} onDone={load} />
+                </div>))}
+        </div>
+        {authz && <AuthorizeModal cid={cid} cand={{ id: d.candidate.id, name: d.candidate.name }} rounds={authRounds} onClose={() => { setAuthz(false); load(); }} />}
     </Modal>);
 }
 
@@ -453,13 +567,3 @@ function ReviewQueue({ cid }) {
     );
 }
 
-function AttemptDetail({ a, onClose }) {
-    return (<Modal title={`${a.candidate_name} · ${a.round_name} · Attempt ${a.attempt_number}`} onClose={onClose} wide>
-        <div className="text-sm text-zinc-400 mb-4 grid grid-cols-2 gap-2"><span>Status: <b className="text-white">{a.status}</b></span><span>Score: <b className="text-white">{a.score}/{a.max_score} ({a.percentage}%)</b></span>
-            <span>Reason: {a.submission_reason}</span><span>Shortlisted: {a.shortlisted === null ? '—' : a.shortlisted ? 'Yes' : 'No'}</span></div>
-        {a.incidents?.length > 0 && <div className="mb-4 bg-amber-900/20 border border-amber-800 rounded p-3 text-xs text-amber-200"><b>Incidents:</b> {a.incidents.map((i, k) => `${i.event_type} (${i.duration_seconds}s→${i.outcome})`).join(', ')}</div>}
-        <div className="space-y-2" data-testid="attempt-questions">{a.questions.map(q => (<div key={q.q_id} className="bg-zinc-900 border border-zinc-800 rounded p-3 text-sm">
-            <div className="flex gap-2"><span className="text-zinc-500">{q.number}.</span><span>{q.text}</span><span className={`ml-auto text-xs font-semibold ${q.awarded ? 'text-emerald-400' : 'text-rose-400'}`}>{q.awarded}/1</span></div>
-            <div className="text-xs text-zinc-500 mt-1 ml-5">{q.type === 'mcq' ? <>Candidate: {q.candidate_selected_option_id || '—'} · Correct: {q.correct_option_id}</> : <>Candidate: "{q.candidate_text ?? '—'}" · Correct: "{q.correct_answer}"</>}</div></div>))}</div>
-    </Modal>);
-}

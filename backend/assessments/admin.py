@@ -140,6 +140,15 @@ class AuthorizationIn(BaseModel):
     reason: str
 
 
+class DecisionIn(BaseModel):
+    campaign_id: str
+    candidate_id: str
+    participation_id: str
+    round_id: str
+    decision: str                       # shortlisted | rejected
+    reason: str
+
+
 # ═══════════════════════════ serializers ═══════════════════════════
 def _campaign_out(c: Dict[str, Any]) -> Dict[str, Any]:
     return {
@@ -1262,6 +1271,10 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
     # fallback: synthesize participations from attempts missing participation_id
     orphan = await db.at_attempts.find({"campaign_id": cid, "participation_id": None}).to_list(100000)
     cand_cache = {}
+    # latest manual Admin decision per (participation_id, round_id)
+    dec_map: Dict[tuple, Dict[str, Any]] = {}
+    async for d in db.at_decisions.find({"campaign_id": cid}).sort("created_at", 1):
+        dec_map[(d.get("participation_id"), d.get("round_id"))] = d
 
     async def cand(cid_):
         if cid_ not in cand_cache:
@@ -1284,6 +1297,7 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
 
     async def build_row(cand_id, pnum, part_doc, attempts):
         c = await cand(cand_id)
+        pid = C.sid(part_doc["_id"]) if part_doc else f"{cand_id}:{pnum}"
         by_round = {}
         all_hist = {}
         for a in attempts:
@@ -1298,27 +1312,39 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
                           and (a.get("status") in C.TERMINAL or cur.get("status") not in C.TERMINAL)))
             if better:
                 by_round[rid] = _cell(a)
-        # overall outcome along the campaign's round order
+        # overlay automatic vs final (manual override) decision per round
+        for rid, cell in by_round.items():
+            auto = cell.get("shortlisted")
+            dec = dec_map.get((pid, rid))
+            cell["automatic_shortlisted"] = auto
+            cell["automatic_result"] = C.automatic_decision(auto)
+            cell["final_decision"] = dec.get("decision") if dec else C.automatic_decision(auto)
+            cell["overridden"] = bool(dec)
+            cell["decision_reason"] = dec.get("reason") if dec else None
+            cell["decided_by"] = dec.get("admin") if dec else None
+            cell["decided_at"] = C.to_ist(C.parse_dt(dec.get("created_at"))) if dec else None
+        any_override = any(cell.get("overridden") for cell in by_round.values())
+        # overall outcome along the campaign's round order — uses EFFECTIVE decision
         outcome = "not_started"
         if attempts:
             outcome = "in_progress"
-            last_terminal_short = None
+            last_eff = None
             for rd in round_defs:
                 cell = by_round.get(rd["id"])
                 if not cell or cell.get("status") not in C.TERMINAL:
-                    outcome = "in_progress"; last_terminal_short = None; break
-                last_terminal_short = cell.get("shortlisted")
-                if cell.get("shortlisted") is False:
-                    outcome = "rejected"; last_terminal_short = False; break
+                    outcome = "in_progress"; last_eff = None; break
+                last_eff = cell.get("final_decision")
+                if last_eff == "rejected":
+                    outcome = "rejected"; break
             else:
-                outcome = "shortlisted" if last_terminal_short else ("rejected" if last_terminal_short is False else "completed")
+                outcome = "shortlisted" if last_eff == "shortlisted" else ("rejected" if last_eff == "rejected" else "completed")
         started = None
         if part_doc:
             started = part_doc.get("started_at")
         if not started and attempts:
             started = min((C.parse_dt(a.get("started_at")) for a in attempts if a.get("started_at")), default=None)
         return {
-            "participation_id": C.sid(part_doc["_id"]) if part_doc else f"{cand_id}:{pnum}",
+            "participation_id": pid,
             "candidate_id": cand_id, "candidate_name": c.get("name", ""),
             "candidate_email": c.get("email", ""), "candidate_phone": c.get("phone", ""),
             "job_role": c.get("job_role", ""),
@@ -1328,6 +1354,7 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
             "authorized_by": (part_doc or {}).get("authorized_by"),
             "authorization_reason": (part_doc or {}).get("authorization_reason"),
             "rounds": by_round, "history": all_hist, "final_outcome": outcome,
+            "has_override": any_override,
         }
 
     for p in parts:
@@ -1346,6 +1373,37 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
     return {"rounds": round_defs, "rows": rows, "campaign_name": camp.get("name", "")}
 
 
+def _filter_consolidated(rows, *, q="", outcome="", attended="", date_from="", date_to="",
+                         round_id="", shortlisted="", submission_reason=""):
+    if q:
+        ql = q.strip().lower()
+        rows = [r for r in rows if ql in (r["candidate_name"] or "").lower()
+                or ql in (r["candidate_email"] or "").lower() or ql in (r.get("candidate_phone") or "").lower()]
+    if outcome:
+        rows = [r for r in rows if r["final_outcome"] == outcome]
+    if attended == "attended":
+        rows = [r for r in rows if r["final_outcome"] != "not_started"]
+    elif attended == "not_attended":
+        rows = [r for r in rows if r["final_outcome"] == "not_started"]
+    elif attended == "in_progress":
+        rows = [r for r in rows if r["final_outcome"] == "in_progress"]
+    elif attended == "completed":
+        rows = [r for r in rows if r["final_outcome"] in ("completed", "shortlisted", "rejected")]
+    df, dt = C.valid_date_str(date_from), C.valid_date_str(date_to)
+    if df:
+        rows = [r for r in rows if (r.get("test_date") or "") >= df]
+    if dt:
+        rows = [r for r in rows if (r.get("test_date") or "") <= dt]
+    if round_id:
+        rows = [r for r in rows if (r.get("rounds") or {}).get(round_id)]
+    if shortlisted in ("true", "false"):
+        want = "shortlisted" if shortlisted == "true" else "rejected"
+        rows = [r for r in rows if any((c or {}).get("final_decision") == want for c in (r.get("rounds") or {}).values())]
+    if submission_reason:
+        rows = [r for r in rows if any((c or {}).get("submission_reason") == submission_reason for c in (r.get("rounds") or {}).values())]
+    return rows
+
+
 @admin_router.get("/campaigns/{cid}/results-consolidated")
 async def results_consolidated(cid: str, request: Request,
                                q: str = Query(""), outcome: str = Query(""),
@@ -1357,30 +1415,9 @@ async def results_consolidated(cid: str, request: Request,
     await C.require_admin(request)
     db = C.get_db()
     data = await _consolidated_rows(db, cid)
-    rows = data["rows"]
-    if q:
-        ql = q.strip().lower()
-        rows = [r for r in rows if ql in (r["candidate_name"] or "").lower()
-                or ql in (r["candidate_email"] or "").lower() or ql in (r.get("candidate_phone") or "").lower()]
-    if outcome:
-        rows = [r for r in rows if r["final_outcome"] == outcome]
-    if attended == "attended":
-        rows = [r for r in rows if r["final_outcome"] != "not_started"]
-    elif attended == "not_attended":
-        rows = [r for r in rows if r["final_outcome"] == "not_started"]
-    df, dt = C.valid_date_str(date_from), C.valid_date_str(date_to)
-    if df:
-        rows = [r for r in rows if (r.get("test_date") or "") >= df]
-    if dt:
-        rows = [r for r in rows if (r.get("test_date") or "") <= dt]
-    if round_id:
-        rows = [r for r in rows if (r.get("rounds") or {}).get(round_id)]
-    if shortlisted in ("true", "false"):
-        want = shortlisted == "true"
-        rows = [r for r in rows if any((c or {}).get("shortlisted") is want for c in (r.get("rounds") or {}).values())]
-    if submission_reason:
-        rows = [r for r in rows if any((c or {}).get("submission_reason") == submission_reason for c in (r.get("rounds") or {}).values())]
-
+    rows = _filter_consolidated(data["rows"], q=q, outcome=outcome, attended=attended,
+                                date_from=date_from, date_to=date_to, round_id=round_id,
+                                shortlisted=shortlisted, submission_reason=submission_reason)
     def _key(r):
         if sort_by == "participation_number":
             return r.get("participation_number") or 0
@@ -1399,7 +1436,8 @@ async def results_consolidated(cid: str, request: Request,
 
 
 def _round_cols():
-    return ["Score", "Max", "%", "Status", "Shortlist", "Start (IST)", "End (IST)",
+    return ["Score", "Max", "%", "Status", "Automatic Result", "Final Decision", "Admin Override",
+            "Decision Reason", "Start (IST)", "End (IST)",
             "Time Taken (s)", "Remaining (s)", "Submission Reason", "Attempt"]
 
 
@@ -1410,13 +1448,14 @@ def _consolidated_record(r, round_defs):
     for rd in round_defs:
         cell = (r.get("rounds") or {}).get(rd["id"])
         if cell:
-            sl = "Shortlisted" if cell.get("shortlisted") else ("Not Shortlisted" if cell.get("shortlisted") is False else "Pending")
             base += [cell.get("score"), cell.get("max_score"), cell.get("percentage"), cell.get("status"),
-                     sl, cell.get("started_at") or "", cell.get("submitted_at") or "",
+                     cell.get("automatic_result") or "pending", cell.get("final_decision") or "pending",
+                     ("Yes" if cell.get("overridden") else "No"), cell.get("decision_reason") or "",
+                     cell.get("started_at") or "", cell.get("submitted_at") or "",
                      cell.get("time_taken_sec"), cell.get("remaining_sec"),
                      cell.get("submission_reason") or "", cell.get("attempt_number")]
         else:
-            base += ["", "", "", "not_attempted", "", "", "", "", "", "", ""]
+            base += ["", "", "", "not_attempted", "", "", "", "", "", "", "", "", "", ""]
     return base
 
 
@@ -1428,14 +1467,27 @@ def _consolidated_headers(round_defs):
     return headers
 
 
+async def _filtered_consolidated(db, cid, request):
+    """Shared by exports: build consolidated rows then apply the same URL filters."""
+    data = await _consolidated_rows(db, cid)
+    qp = request.query_params
+    rows = _filter_consolidated(data["rows"],
+                                q=qp.get("q", ""), outcome=qp.get("outcome", ""),
+                                attended=qp.get("attended", ""), date_from=qp.get("date_from", ""),
+                                date_to=qp.get("date_to", ""), round_id=qp.get("round_id", ""),
+                                shortlisted=qp.get("shortlisted", ""),
+                                submission_reason=qp.get("submission_reason", ""))
+    return data, rows
+
+
 @admin_router.get("/campaigns/{cid}/export/consolidated.csv")
 async def export_consolidated_csv(cid: str, request: Request):
     await C.require_admin(request)
     db = C.get_db()
-    data = await _consolidated_rows(db, cid)
+    data, rows = await _filtered_consolidated(db, cid, request)
     headers = _consolidated_headers(data["rounds"])
-    rows = [_consolidated_record(r, data["rounds"]) for r in data["rows"]]
-    return _csv_response(headers, rows, f"consolidated_{cid}.csv")
+    out = [_consolidated_record(r, data["rounds"]) for r in rows]
+    return _csv_response(headers, out, f"consolidated_{cid}.csv")
 
 
 @admin_router.get("/campaigns/{cid}/export/consolidated.xlsx")
@@ -1444,7 +1496,7 @@ async def export_consolidated_xlsx(cid: str, request: Request):
     db = C.get_db()
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
-    data = await _consolidated_rows(db, cid)
+    data, rows = await _filtered_consolidated(db, cid, request)
     headers = _consolidated_headers(data["rounds"])
     wb = Workbook()
     ws = wb.active
@@ -1455,7 +1507,7 @@ async def export_consolidated_xlsx(cid: str, request: Request):
     for cell in ws[1]:
         cell.font = hf
         cell.fill = fill
-    for r in data["rows"]:
+    for r in rows:
         ws.append([_san(x) for x in _consolidated_record(r, data["rounds"])])
     ws.freeze_panes = "A2"
     buf = io.BytesIO()
@@ -1464,6 +1516,196 @@ async def export_consolidated_xlsx(cid: str, request: Request):
     return Response(content=buf.getvalue(),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="consolidated_{cid}.xlsx"'})
+
+
+# ═══════════════════════════ full result (one participation, all rounds/attempts) ═══════════════════════════
+@admin_router.get("/campaigns/{cid}/full-result")
+async def full_result(cid: str, request: Request,
+                      candidate_id: str = Query(...), participation_number: int = Query(1)):
+    """Complete history for ONE campaign participation: candidate + campaign info,
+    every round in configured order, every attempt (with question-wise review and
+    incidents) and the full Admin decision history. Historical snapshots are
+    returned exactly as stored — nothing is recomputed from the live question bank."""
+    await C.require_admin(request)
+    db = C.get_db()
+    camp = await db.at_campaigns.find_one({"_id": C.oid(cid)})
+    if not camp:
+        raise HTTPException(404, "Campaign not found")
+    cand = await db.at_candidates.find_one({"_id": C.oid(candidate_id)})
+    if not cand:
+        raise HTTPException(404, "Candidate not found")
+    part = await db.at_participations.find_one(
+        {"campaign_id": cid, "candidate_id": candidate_id, "participation_number": participation_number})
+    pid = C.sid(part["_id"]) if part else f"{candidate_id}:{participation_number}"
+    # attempts for this participation (real pid or orphan fallback)
+    if part:
+        attempts = await db.at_attempts.find({"participation_id": pid}).to_list(100000)
+    else:
+        attempts = await db.at_attempts.find(
+            {"campaign_id": cid, "candidate_id": candidate_id,
+             "participation_number": participation_number, "participation_id": None}).to_list(100000)
+
+    round_ids = camp.get("round_ids") or []
+    round_cache = {}
+    by_round_attempts: Dict[str, List[Dict[str, Any]]] = {}
+    for a in attempts:
+        a2 = await C.maybe_expire(a)
+        by_round_attempts.setdefault(a2.get("round_id"), []).append(a2)
+
+    async def _attempt_full(a):
+        answers = a.get("answers", {}) or {}
+        qs = a.get("questions", []) or []
+        review = [C.question_for_admin_review(q, answers.get(q["q_id"])) for q in qs]
+        answered = sum(1 for q in qs if answers.get(q["q_id"]))
+        correct = sum(1 for r in review if r.get("awarded"))
+        incidents = await db.at_incidents.find({"attempt_id": C.sid(a["_id"])}).sort("detected_at", 1).to_list(1000)
+        retake_info = None
+        if (a.get("attempt_number") or 1) > 1:
+            rt = await db.at_retakes.find_one(
+                {"campaign_id": cid, "round_id": a.get("round_id"), "candidate_id": candidate_id,
+                 "new_attempt_number": a.get("attempt_number")})
+            if rt:
+                retake_info = {"reason": rt.get("reason"), "admin": rt.get("admin")}
+        return {
+            "attempt_id": C.sid(a["_id"]), "attempt_number": a.get("attempt_number"),
+            "status": a.get("status"), "submission_reason": a.get("submission_reason"),
+            "started_at": C.to_ist(C.parse_dt(a.get("started_at"))),
+            "submitted_at": C.to_ist(C.parse_dt(a.get("submitted_at"))),
+            "duration_allowed_min": round((a.get("duration_seconds_allowed") or 0) / 60, 1),
+            "time_taken_sec": a.get("time_taken_seconds"), "remaining_sec": a.get("remaining_seconds"),
+            "score": a.get("score"), "max_score": a.get("max_score"), "percentage": a.get("percentage"),
+            "correct": correct, "incorrect": answered - correct, "unanswered": len(qs) - answered,
+            "automatic_shortlisted": a.get("shortlisted"),
+            "retake_authorization": retake_info,
+            "questions": review,
+            "incidents": [{
+                "event_type": i.get("event_type"), "detected_at": C.to_ist(C.parse_dt(i.get("detected_at"))),
+                "duration_seconds": i.get("duration_seconds"), "threshold": i.get("threshold"),
+                "outcome": i.get("outcome"), "source": i.get("source")} for i in incidents],
+        }
+
+    rounds_out = []
+    for order, rid in enumerate(round_ids, start=1):
+        if rid not in round_cache:
+            round_cache[rid] = await db.at_rounds.find_one({"_id": C.oid(rid)})
+        rnd = round_cache[rid] or {}
+        atts = sorted(by_round_attempts.get(rid, []), key=lambda x: x.get("attempt_number", 1))
+        latest = None
+        for a in atts:
+            if a.get("status") in C.TERMINAL:
+                latest = a
+        if latest is None and atts:
+            latest = atts[-1]
+        auto = latest.get("shortlisted") if latest else None
+        dec = await C.latest_decision(pid, rid)
+        dec_hist = await db.at_decisions.find(
+            {"participation_id": pid, "round_id": rid}).sort("created_at", 1).to_list(1000)
+        rounds_out.append({
+            "round_id": rid, "round_number": order, "round_name": rnd.get("name", "Round"),
+            "duration_minutes": rnd.get("duration_minutes"),
+            "shortlist_threshold": rnd.get("shortlist_threshold"),
+            "status": (latest or {}).get("status") if latest else "not_attempted",
+            "automatic_result": C.automatic_decision(auto),
+            "final_decision": dec.get("decision") if dec else C.automatic_decision(auto),
+            "overridden": bool(dec),
+            "attempts": [await _attempt_full(a) for a in atts],
+            "decision_history": [{
+                "decision": d.get("decision"), "previous_effective": d.get("previous_effective"),
+                "automatic_result": d.get("automatic_result"), "reason": d.get("reason"),
+                "admin": d.get("admin"), "created_at": C.to_ist(C.parse_dt(d.get("created_at")))}
+                for d in dec_hist],
+        })
+
+    started = (part or {}).get("started_at")
+    if not started and attempts:
+        started = min((C.parse_dt(a.get("started_at")) for a in attempts if a.get("started_at")), default=None)
+    overall = "not_started"
+    if attempts:
+        overall = "in_progress"
+        last_eff = None
+        for rr in rounds_out:
+            if rr["status"] not in C.TERMINAL:
+                overall = "in_progress"; last_eff = None; break
+            last_eff = rr["final_decision"]
+            if last_eff == "rejected":
+                overall = "rejected"; break
+        else:
+            overall = "shortlisted" if last_eff == "shortlisted" else ("rejected" if last_eff == "rejected" else "completed")
+    return {
+        "candidate": {"id": candidate_id, "name": cand.get("name"), "email": cand.get("email"),
+                      "phone": cand.get("phone", ""), "job_role": cand.get("job_role", "")},
+        "campaign": {"id": cid, "name": camp.get("name")},
+        "participation_id": pid, "participation_number": participation_number,
+        "test_date": (part or {}).get("test_date") or cand.get("test_date"),
+        "participation_status": (part or {}).get("status") or overall,
+        "started_at": C.to_ist(C.parse_dt(started)) if started else None,
+        "final_outcome": overall,
+        "authorized_by": (part or {}).get("authorized_by"),
+        "authorization_reason": (part or {}).get("authorization_reason"),
+        "rounds": rounds_out,
+    }
+
+
+# ═══════════════════════════ admin shortlist/reject decision override ═══════════════════════════
+@admin_router.post("/decisions")
+async def create_decision(body: DecisionIn, request: Request):
+    """Record an Admin shortlist/reject override for ONE round of ONE participation.
+    Automatic scores are never touched — only the recruitment/eligibility decision.
+    Every event is appended immutably with the mandatory reason and admin identity."""
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    if body.decision not in ("shortlisted", "rejected"):
+        raise HTTPException(400, "Decision must be 'shortlisted' or 'rejected'")
+    if not body.reason.strip():
+        raise HTTPException(400, "A reason is required for a decision override")
+    cand = await db.at_candidates.find_one({"_id": C.oid(body.candidate_id)})
+    if not cand:
+        raise HTTPException(404, "Candidate not found")
+    rnd = await db.at_rounds.find_one({"_id": C.oid(body.round_id)})
+    if not rnd:
+        raise HTTPException(404, "Round not found")
+    # resolve the frozen automatic result for this round/participation
+    if body.participation_id and ":" not in body.participation_id:
+        latest_attempt = await db.at_attempts.find_one(
+            {"participation_id": body.participation_id, "round_id": body.round_id,
+             "status": {"$in": list(C.TERMINAL)}}, sort=[("attempt_number", -1)])
+    else:
+        latest_attempt = await db.at_attempts.find_one(
+            {"campaign_id": body.campaign_id, "candidate_id": body.candidate_id, "round_id": body.round_id,
+             "status": {"$in": list(C.TERMINAL)}}, sort=[("attempt_number", -1)])
+    automatic = C.automatic_decision((latest_attempt or {}).get("shortlisted"))
+    prev = await C.latest_decision(body.participation_id, body.round_id)
+    previous_effective = prev.get("decision") if prev else automatic
+    doc = {
+        "campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+        "participation_id": body.participation_id, "round_id": body.round_id,
+        "decision": body.decision, "automatic_result": automatic,
+        "previous_effective": previous_effective, "reason": body.reason.strip(),
+        "admin": admin, "created_at": C.now_utc(),
+    }
+    res = await db.at_decisions.insert_one(doc)
+    # flag a progression conflict if a later round was already attempted and this is a rejection
+    conflict = False
+    if body.decision == "rejected":
+        camp = await db.at_campaigns.find_one({"_id": C.oid(body.campaign_id)})
+        rids = (camp or {}).get("round_ids") or []
+        if body.round_id in rids:
+            later = rids[rids.index(body.round_id) + 1:]
+            if later:
+                q = {"campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+                     "round_id": {"$in": later}}
+                if body.participation_id and ":" not in body.participation_id:
+                    q["participation_id"] = body.participation_id
+                conflict = await db.at_attempts.count_documents(q) > 0
+    if conflict:
+        await C.log_review("decision_progression_conflict", body.campaign_id,
+                           candidate_id=body.candidate_id, round_id=body.round_id, severity="warning",
+                           detail="Candidate was rejected for a round after a later round was already attempted — review progression.")
+    await C.audit("decision.override", admin, candidate_id=body.candidate_id, campaign_id=body.campaign_id,
+                  round_id=body.round_id, decision=body.decision, automatic=automatic, reason=body.reason.strip())
+    return {"id": C.sid(res.inserted_id), "decision": body.decision, "automatic_result": automatic,
+            "previous_effective": previous_effective, "progression_conflict": conflict}
+
 
 
 # ═══════════════════════════ operational review queue ═══════════════════════════

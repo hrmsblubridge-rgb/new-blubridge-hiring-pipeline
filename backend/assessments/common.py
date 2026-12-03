@@ -539,6 +539,8 @@ async def ensure_assess_indexes():
         await _db.at_images.create_index([("round_id", 1), ("filename", 1)])
         await _db.at_images.create_index([("round_slug", 1), ("filename", 1)])
         await _db.at_security_log.create_index([("campaign_id", 1), ("ts", -1)])
+        await _db.at_decisions.create_index([("participation_id", 1), ("round_id", 1), ("created_at", -1)])
+        await _db.at_decisions.create_index([("campaign_id", 1), ("candidate_id", 1)])
         await _db.at_candidates.create_index([("campaign_id", 1), ("archived", 1)])
         await _db.at_incidents.create_index([("campaign_id", 1), ("candidate_id", 1)])
         await _db.at_form_responses.create_index([("campaign_id", 1), ("candidate_id", 1)], unique=True)
@@ -723,3 +725,31 @@ def email_fingerprint(email: str) -> str:
 def slugify(s: str) -> str:
     out = re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
     return out or "round"
+
+
+# ─────────────────────────── admin final-decision overrides ───────────────────────────
+async def latest_decision(participation_id: str, round_id: str) -> Optional[Dict[str, Any]]:
+    """Most recent manual Admin decision event for a (participation, round), or None."""
+    if not participation_id or not round_id:
+        return None
+    return await _db.at_decisions.find_one(
+        {"participation_id": participation_id, "round_id": round_id},
+        sort=[("created_at", -1)])
+
+
+def automatic_decision(automatic_shortlisted) -> Optional[str]:
+    """Map the frozen automatic shortlist flag to a decision string."""
+    if automatic_shortlisted is True:
+        return "shortlisted"
+    if automatic_shortlisted is False:
+        return "rejected"
+    return None
+
+
+async def effective_decision(participation_id: str, round_id: str, automatic_shortlisted) -> Optional[str]:
+    """The decision that governs eligibility: a manual override if one exists,
+    otherwise the automatic result. Returns 'shortlisted' | 'rejected' | None."""
+    d = await latest_decision(participation_id, round_id)
+    if d:
+        return d.get("decision")
+    return automatic_decision(automatic_shortlisted)
