@@ -1099,17 +1099,28 @@ async def create_authorization(body: AuthorizationIn, request: Request):
         return {"id": C.sid(res.inserted_id), "type": body.type, "new_attempt_number": doc["new_attempt_number"]}
 
     # participation-level authorization (repeat_same_campaign / different_campaign)
-    if await db.at_participations.find_one({"campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+    # For a different campaign, body.campaign_id is the TARGET campaign; the
+    # authorization must be stored against the candidate's record IN that campaign
+    # (assignment there is required first — it never auto-grants a test).
+    if body.type == "different_campaign":
+        tgt = await db.at_candidates.find_one(
+            {"campaign_id": body.campaign_id, "email": C.norm_email(cand.get("email", ""))})
+        if not tgt:
+            raise HTTPException(400, "Candidate is not assigned to that campaign yet — add them to it first. Assignment alone does not grant a test.")
+        target_candidate_id = C.sid(tgt["_id"])
+    else:
+        target_candidate_id = body.candidate_id
+    if await db.at_participations.find_one({"campaign_id": body.campaign_id, "candidate_id": target_candidate_id,
                                             "status": "in_progress"}):
         raise HTTPException(409, "Candidate still has a participation in progress in this campaign")
-    if await db.at_authorizations.find_one({"campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+    if await db.at_authorizations.find_one({"campaign_id": body.campaign_id, "candidate_id": target_candidate_id,
                                             "type": body.type, "consumed": False}):
         raise HTTPException(409, "An unused authorization of this type already exists for this candidate")
-    doc = {"type": body.type, "campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
+    doc = {"type": body.type, "campaign_id": body.campaign_id, "candidate_id": target_candidate_id,
            "round_id": None, "test_date": test_date, "reason": body.reason, "admin": admin,
            "created_at": C.now_utc(), "consumed": False}
     res = await db.at_authorizations.insert_one(doc)
-    await C.audit(f"authorize.{body.type}", admin, candidate_id=body.candidate_id,
+    await C.audit(f"authorize.{body.type}", admin, candidate_id=target_candidate_id,
                   campaign_id=body.campaign_id, reason=body.reason, test_date=test_date)
     return {"id": C.sid(res.inserted_id), "type": body.type}
 
@@ -1230,10 +1241,17 @@ async def export_results(cid: str, request: Request):
 async def export_answers(cid: str, request: Request):
     await C.require_admin(request)
     db = C.get_db()
+    # honour the same active filters as the consolidated view — only export
+    # answers for the participations that match the current filter set
+    _data, frows = await _filtered_consolidated(db, cid, request)
+    allowed = {r["participation_id"] for r in frows}
     attempts = await db.at_attempts.find({"campaign_id": cid}).sort("started_at", -1).to_list(100000)
     cand_cache, round_cache = {}, {}
     rows = []
     for a in attempts:
+        pkey = a.get("participation_id") or f'{a.get("candidate_id")}:{a.get("participation_number", 1)}'
+        if pkey not in allowed:
+            continue
         cid_ = a.get("candidate_id")
         rid_ = a.get("round_id")
         if cid_ not in cand_cache:

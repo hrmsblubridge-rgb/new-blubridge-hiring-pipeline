@@ -1,0 +1,60 @@
+{
+  "summary": "Frontend-only test of the Online Assessments enhancement at /assessments (admin 'Admin User'), using campaign CB_Camp_1796312435 (id 6b118d8ccb4ce3da03236ed4). Working: all four tabs; Scenario A (the required Test Campaign dropdown in the Add Candidate modal is preselected and saving without a campaign is blocked); A2 (candidate filters and Clear Filters); C (View Full Result: header, rounds, attempts, question-wise answers); D, D2, E (decision overrides with mandatory reason; the automatic score and automatic result stay the same); F (Authorize / Allow Another Test from the Candidate row and from Full Result, with mandatory reason, success and 409 duplicate toasts); G (Admin Decision badge). Bugs: (1) the Results 'submission reason' filter always returns 0 rows because the UI sends status codes but the backend compares against the stored reason codes; (2) the Answers export ignores all filters; (3) on the Results tab, filter changes often show stale data because each request takes about 3s and late answers overwrite newer ones (no stale-response guard). The Candidate List has the same race, plus one request per keystroke in search.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/assess/admin/campaigns/{cid}/results-consolidated?submission_reason=...", "issue": "_filter_consolidated (admin.py ~L1402) compares cell.submission_reason to the UI values 'submitted'/'auto_submitted_time'/'auto_submitted_inactive'. The stored values are 'SUBMITTED'/'TIME_EXPIRED'/'AUTO_SUBMITTED_SCREEN_INACTIVE' (common.py L409). Result: 'Submitted' returns 0 rows even though all 3 rows have SUBMITTED attempts; 'Time expired' returns 0 even though Alpha and Bravo R2 are TIME_EXPIRED. The consolidated exports use the same filter, so they are affected too. Fix: compare against cell.status, or map UI value to reason code.", "priority": "HIGH"},
+      {"endpoint": "GET /api/assess/admin/campaigns/{cid}/export/answers.csv", "issue": "export_answers (admin.py L1229) takes no filter params. The UI passes q/outcome/etc., but the export always returns every attempt in the campaign: answers.csv?q=alpha still returns the Charlie and Bravo rows, and q=zzzz still returns 6 lines. The spec asks for filtered exports.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "GET results-consolidated / export consolidated.*", "issue": "About 2.8–3.1s per call for a campaign with only 3 rows. _consolidated_rows rebuilds everything on every request. candidates list takes about 1.2s and dashboard about 1.6s. This slowness is what makes the UI race below so visible."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Consolidated (Results filters)", "issue": "The load() callback has no AbortController or request-id guard. With ~3s responses, an older request can finish after a newer one and overwrite it. Seen with 2s waits per change: outcome=shortlisted showed 3 (correct is 1); status=not_attended showed 3 (correct is 0); search 'bravo' showed 3 (correct is 1); after Clear Filters it showed '0 participation(s)' (correct is 3). With 6s waits the results were correct, which confirms it is a race and not a logic bug.", "selector": "[data-testid=results-filter-toolbar]", "priority": "HIGH"},
+      {"component": "CandidatesTab filters", "issue": "Same stale-response race. Once, status=Completed plus a date range showed 3 candidates including in_progress ones (correct is 1). Search has no debounce: typing 'alpha' fired 5 requests. Add a debounce like Consolidated has, and a stale-response guard.", "selector": "[data-testid=cand-search], [data-testid=cand-status-filter]", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [
+      {"flow": "Authorize > 'Participate in a different campaign'", "issue": "The AuthorizeModal has no target-campaign selector. It always posts campaign_id = the current campaign, so 'different_campaign' is stored against the same campaign as 'repeat_same_campaign'. The admin cannot say which campaign the candidate may join.", "affected_selectors": ["[data-testid=authz-type]"]},
+      {"flow": "Results filters", "issue": "'Any reason' filter options (Submitted / Time expired / Inactivity) always give an empty table (see backend critical #1).", "affected_selectors": ["[data-testid=results-reason-filter]"]}
+    ],
+    "design_issues": [
+      {"screen": "Full Result > AttemptBlock", "issues": ["The 'Review answers' toggle has no data-testid. Suggest review-toggle-<attemptId>."]},
+      {"screen": "Results / Candidates", "issues": ["There is no loading indicator while a filter request is in flight (~3s), so the old table and count stay on screen and look final."]}
+    ]
+  },
+  "passed_scenarios": [
+    "Login, then /assessments: tabs campaigns/rounds/candidates/results render",
+    "A: add-cand-campaign is inside the modal and preselected to CB_Camp_1796312435; empty campaign gives toast 'Select a test campaign'",
+    "A2: search, status, date-from/to and Clear Filters work with adequate waits; the count text updates; Clear Filters resets every field and the button disappears",
+    "B: all filter controls and the 3 export buttons are present; export CSV/XLSX return 200 with filters applied (consolidated)",
+    "C: full-result-<pid> opens a modal with email/phone/campaign/test date/outcome; 2 rounds with attempts; Review answers shows question, candidate answer, correct answer and 1/1",
+    "D2: whitespace-only reason gives toast 'A reason is required' and the decision is unchanged",
+    "D: Alpha R1 rejected: Final 'rejected (Admin override)', Automatic still 'shortlisted', score 1/1 (100%) unchanged, history entry shown, row shows Admin Decision badge, progression conflict toast shown",
+    "E: Bravo R1 (auto rejected) shortlisted: Final shortlisted, Automatic rejected, score 0/1 unchanged",
+    "F: Authorize from the Candidate row (Charlie) and from full-allow-retake (Bravo): 3 types present; no reason is blocked; round_retake recorded (toast 'Authorization recorded', confirmed via GET authorizations); a duplicate gives a 409 toast",
+    "G: override-badge-<pid> appears on the Bravo and Charlie rows"
+  ],
+  "test_report_links": [],
+  "action_items": [
+    "Fix the submission_reason filter mismatch in _filter_consolidated: compare to cell.status, or map submitted->SUBMITTED, auto_submitted_time->TIME_EXPIRED, auto_submitted_inactive->AUTO_SUBMITTED_SCREEN_INACTIVE.",
+    "Make export/answers.csv accept and apply the same filters as consolidated exports.",
+    "Add a stale-response guard (AbortController or request counter) to Consolidated.load and CandidatesTab.load; debounce candidate search; show a loading state.",
+    "Speed up results-consolidated (~3s for 3 rows).",
+    "Add a target-campaign selector to AuthorizeModal for type 'different_campaign'.",
+    "Add data-testid to the 'Review answers' button."
+  ],
+  "critical_code_review_comments": [
+    "AssessmentsHub.js (570 lines) and admin.py (2174 lines) are large. Split Results/FullResult/Authorize into separate modules.",
+    "CampaignPicker uses useState({done:false})[0] as a mutable ref. useRef is the idiomatic choice.",
+    "AuthorizeModal 'different_campaign' is effectively the same as 'repeat_same_campaign' because there is no target campaign."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "not tested (frontend only); 2 backend defects found via the UI", "frontend": "~80% (all 10 scenarios reachable and functional; the reason filter and filtered answers export are broken, and filter results are unreliable because of the race)"},
+  "test_credentials": "Admin User / Admin User from /app/memory/test_credentials.md - worked",
+  "seed_data_creation": "No new candidates. Changes in CB_Camp_1796312435 only: Alpha R1 rejected, then reverted to shortlisted (final equals automatic, but now flagged overridden with an Admin Decision badge); Bravo R1 shortlisted, then reverted to rejected; round_retake authorizations created for Bravo R1 (id 6b119452cb4ce3da03237132) and Charlie R1. There is no revoke endpoint, so these remain.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Use campaign id 6b118d8ccb4ce3da03236ed4 (CB_Camp_1796312435), rounds R1=6b118d88cb4ce3da03236eca, R2=6b118d89cb4ce3da03236ece. Admin API login: POST /api/login {username,password} (cookie). Backend calls take about 3s, so wait 5-6s after each filter change in Playwright, or check via curl. Unused retake authz now exist for Bravo R1 and Charlie R1, so a new R1 retake for them returns 409.",
+  "rca of the issue": "Reason filter: frontend REASONS values are attempt.status codes, but the backend filters on attempt.submission_reason, which uses different uppercase codes. Stale filters: React effect fires a request per state change without cancellation; slow (~3s) backend responses resolve out of order and the last one to resolve wins. Answers export: the endpoint signature has no query params, so the filters the UI sends are silently ignored."
+}

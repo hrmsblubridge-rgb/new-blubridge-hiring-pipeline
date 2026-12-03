@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { toast } from 'sonner';
@@ -167,10 +167,13 @@ function CandidatesTab() {
     const [list, setList] = useState([]);
     const [total, setTotal] = useState(0);
     const [page, setPage] = useState(1);
+    const [qInput, setQInput] = useState('');
     const [q, setQ] = useState('');
     const [statusF, setStatusF] = useState('');
     const [dateFrom, setDateFrom] = useState('');
     const [dateTo, setDateTo] = useState('');
+    const [loading, setLoading] = useState(false);
+    const reqRef = useRef(0);
     const [rounds, setRounds] = useState([]);
     const [add, setAdd] = useState(false);
     const [bulk, setBulk] = useState(false);
@@ -181,15 +184,18 @@ function CandidatesTab() {
     const pageSize = 25;
     const load = useCallback(async () => {
         if (!cid) { setList([]); return; }
+        const rid = ++reqRef.current; setLoading(true);
         try {
             const [c, det] = await Promise.all([
                 ax.get(`/campaigns/${cid}/candidates`, { params: { q, status: statusF, date_from: dateFrom, date_to: dateTo, page, page_size: pageSize } }),
                 ax.get(`/campaigns/${cid}`)]);
+            if (rid !== reqRef.current) return;
             setList(c.data.candidates || []); setTotal(c.data.total || 0);
             setMethod(det.data.login_method); setRounds(det.data.rounds || []);
-        } catch (e) { err(e); }
+        } catch (e) { if (rid === reqRef.current) err(e); } finally { if (rid === reqRef.current) setLoading(false); }
     }, [cid, q, statusF, dateFrom, dateTo, page]);
     useEffect(() => { load(); }, [load]);
+    useEffect(() => { const t = setTimeout(() => setQ(qInput), 350); return () => clearTimeout(t); }, [qInput]);
     useEffect(() => { setPage(1); }, [cid, q, statusF, dateFrom, dateTo]);
     const reissue = async (id) => { try { const r = await ax.post(`/candidates/${id}/reissue-password`); setCred(r.data.temp_password); } catch (e) { err(e); } };
     const setDate = async (id, test_date) => { if (!test_date) return; try { await ax.post(`/candidates/${id}/test-date`, { test_date }); toast.success('Test date saved'); load(); } catch (e) { err(e); } };
@@ -203,12 +209,13 @@ function CandidatesTab() {
                     <button onClick={() => setAdd(true)} data-testid="add-candidate-btn" className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium flex items-center gap-1"><Plus size={14} /> Add Candidate</button></div>}
             </div>
             {cid && <div className="flex gap-2 mb-4 flex-wrap items-center">
-                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone" value={q} data-testid="cand-search" onChange={e => setQ(e.target.value)} /></div>
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone" value={qInput} data-testid="cand-search" onChange={e => setQInput(e.target.value)} /></div>
                 <select className={inp.replace('w-full', '') + ' w-44'} value={statusF} data-testid="cand-status-filter" onChange={e => setStatusF(e.target.value)}>
                     <option value="">All candidates</option><option value="attended">Attended</option><option value="not_attended">Not attended</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select>
                 <label className="text-xs text-zinc-500 flex items-center gap-1">From <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateFrom} data-testid="cand-date-from" onChange={e => setDateFrom(e.target.value)} /></label>
                 <label className="text-xs text-zinc-500 flex items-center gap-1">To <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateTo} data-testid="cand-date-to" onChange={e => setDateTo(e.target.value)} /></label>
-                {(q || statusF || dateFrom || dateTo) && <button onClick={() => { setQ(''); setStatusF(''); setDateFrom(''); setDateTo(''); }} data-testid="cand-clear-filters" className="text-xs px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded">Clear Filters</button>}
+                {(qInput || statusF || dateFrom || dateTo) && <button onClick={() => { setQInput(''); setQ(''); setStatusF(''); setDateFrom(''); setDateTo(''); }} data-testid="cand-clear-filters" className="text-xs px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded">Clear Filters</button>}
+                {loading && <span className="text-xs text-indigo-400" data-testid="cand-loading">Loading…</span>}
                 <span className="text-xs text-zinc-500 ml-auto">{total} candidate(s)</span>
             </div>}
             {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to manage its candidates.</div> :
@@ -322,20 +329,25 @@ function BulkCandidate({ cid, onClose }) {
 function AuthorizeModal({ cid, cand, rounds, onClose }) {
     const [type, setType] = useState('repeat_same_campaign');
     const [roundId, setRoundId] = useState(rounds[0]?.id || '');
+    const [targetCid, setTargetCid] = useState('');
+    const [campaigns, setCampaigns] = useState([]);
     const [testDate, setTestDate] = useState('');
     const [reason, setReason] = useState('');
     const [busy, setBusy] = useState(false);
+    useEffect(() => { ax.get('/campaigns').then(r => setCampaigns((r.data.campaigns || []).filter(c => c.id !== cid))).catch(() => {}); }, [cid]);
     const submit = async () => {
         if (!reason.trim()) { toast.error('A reason is required'); return; }
         if (type === 'round_retake' && !roundId) { toast.error('Select a round'); return; }
+        if (type === 'different_campaign' && !targetCid) { toast.error('Select the target campaign'); return; }
         setBusy(true);
         try {
-            await ax.post('/authorizations', { type, campaign_id: cid, candidate_id: cand.id, round_id: type === 'round_retake' ? roundId : null, test_date: testDate || null, reason });
+            const campaign_id = type === 'different_campaign' ? targetCid : cid;
+            await ax.post('/authorizations', { type, campaign_id, candidate_id: cand.id, round_id: type === 'round_retake' ? roundId : null, test_date: testDate || null, reason });
             toast.success('Authorization recorded'); onClose();
         } catch (e) { err(e); } finally { setBusy(false); }
     };
     return (<Modal title={`Authorize · ${cand.name}`} onClose={onClose}>
-        <p className="text-xs text-zinc-500 mb-4">All authorizations are recorded with your name, a timestamp and the reason. Previous attempts, scores and history are always preserved.</p>
+        <p className="text-xs text-zinc-500 mb-4">All authorizations are recorded with your name, a timestamp and the reason. Previous attempts, scores and history are always preserved. Granting an authorization never starts the test automatically.</p>
         <Field label="Authorization Type"><select className={inp} data-testid="authz-type" value={type} onChange={e => setType(e.target.value)}>
             <option value="repeat_same_campaign">Another full participation — same campaign</option>
             <option value="different_campaign">Participate in a different campaign</option>
@@ -343,6 +355,8 @@ function AuthorizeModal({ cid, cand, rounds, onClose }) {
         </select></Field>
         {type === 'round_retake' && <Field label="Round"><select className={inp} data-testid="authz-round" value={roundId} onChange={e => setRoundId(e.target.value)}>
             {rounds.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></Field>}
+        {type === 'different_campaign' && <Field label="Target Campaign (candidate must already be assigned there)"><select className={inp} data-testid="authz-target-campaign" value={targetCid} onChange={e => setTargetCid(e.target.value)}>
+            <option value="">Select campaign…</option>{campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>}
         {type !== 'round_retake' && <Field label="New Assigned Test Date (IST) — optional, defaults to candidate's date"><input type="date" className={inp} data-testid="authz-date" value={testDate} onChange={e => setTestDate(e.target.value)} /></Field>}
         <Field label="Reason *"><textarea className={inp} rows={3} data-testid="authz-reason" value={reason} onChange={e => setReason(e.target.value)} placeholder="Why is this additional attempt/participation being granted?" /></Field>
         <button onClick={submit} disabled={busy} data-testid="authz-submit" className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 rounded font-medium">{busy ? 'Saving…' : 'Record Authorization'}</button>
@@ -379,11 +393,14 @@ function Consolidated({ cid }) {
     const [sortBy, setSortBy] = useState('candidate_name'); const [sortDir, setSortDir] = useState('asc');
     const [page, setPage] = useState(1); const pageSize = 25;
     const [detail, setDetail] = useState(null);
+    const [loading, setLoading] = useState(false);
+    const reqRef = useRef(0);
     useEffect(() => { const t = setTimeout(() => { setPage(1); setQ(qInput); }, 350); return () => clearTimeout(t); }, [qInput]);
     useEffect(() => { setPage(1); }, [outcome, attended, dateFrom, dateTo, roundId, shortlisted, subReason]);
     const params = { q, outcome, attended, date_from: dateFrom, date_to: dateTo, round_id: roundId, shortlisted, submission_reason: subReason };
     const load = useCallback(async () => {
-        try { const r = await ax.get(`/campaigns/${cid}/results-consolidated`, { params: { ...params, sort_by: sortBy, sort_dir: sortDir, page, page_size: pageSize } }); setData(r.data); } catch (e) { err(e); }
+        const rid = ++reqRef.current; setLoading(true);
+        try { const r = await ax.get(`/campaigns/${cid}/results-consolidated`, { params: { ...params, sort_by: sortBy, sort_dir: sortDir, page, page_size: pageSize } }); if (rid === reqRef.current) setData(r.data); } catch (e) { if (rid === reqRef.current) err(e); } finally { if (rid === reqRef.current) setLoading(false); }
     }, [cid, q, outcome, attended, dateFrom, dateTo, roundId, shortlisted, subReason, sortBy, sortDir, page]); // eslint-disable-line
     useEffect(() => { load(); }, [load]);
     const dl = (path) => { const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString(); window.open(`${API}/api/assess/admin/campaigns/${cid}/export/${path}${qs ? '?' + qs : ''}`, '_blank'); };
@@ -391,7 +408,7 @@ function Consolidated({ cid }) {
     const clearAll = () => { setQInput(''); setQ(''); setOutcome(''); setAttended(''); setDateFrom(''); setDateTo(''); setRoundId(''); setShortlisted(''); setSubReason(''); };
     const hasF = q || outcome || attended || dateFrom || dateTo || roundId || shortlisted || subReason;
     const pages = Math.max(1, Math.ceil(data.total / pageSize));
-    const REASONS = [['', 'Any reason'], ['submitted', 'Submitted'], ['auto_submitted_time', 'Time expired'], ['auto_submitted_inactive', 'Inactivity']];
+    const REASONS = [['', 'Any reason'], ['SUBMITTED', 'Submitted'], ['TIME_EXPIRED', 'Time expired'], ['AUTO_SUBMITTED_SCREEN_INACTIVE', 'Inactivity']];
     const selCls = inp.replace('w-full', '') + ' w-40';
     return (
         <div>
@@ -413,6 +430,7 @@ function Consolidated({ cid }) {
             </div>
             <div className="flex gap-2 mb-4 flex-wrap items-center">
                 <span className="text-xs text-zinc-500">{data.total} participation(s)</span>
+                {loading && <span className="text-xs text-indigo-400" data-testid="results-loading">Loading…</span>}
                 <div className="ml-auto flex gap-2">
                     <button onClick={() => dl('consolidated.xlsx')} data-testid="export-xlsx" className="flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-600 rounded text-sm"><DownloadSimple size={15} /> Consolidated XLSX</button>
                     <button onClick={() => dl('consolidated.csv')} data-testid="export-consolidated-csv" className="flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm"><DownloadSimple size={15} /> CSV</button>
@@ -496,7 +514,7 @@ function AttemptBlock({ a }) {
             <span className="text-zinc-500">{a.started_at} → {a.submitted_at || '—'}</span>
             <span className="text-zinc-500">{a.time_taken_sec != null ? `${a.time_taken_sec}s` : '—'} taken · {a.remaining_sec != null ? `${a.remaining_sec}s` : '—'} left</span>
             {a.submission_reason && <span className="text-zinc-500">· {a.submission_reason}</span>}
-            <button onClick={() => setShow(s => !s)} className="ml-auto text-indigo-400">{show ? 'Hide' : 'Review'} answers</button>
+            <button onClick={() => setShow(s => !s)} data-testid={`review-toggle-${a.attempt_id}`} className="ml-auto text-indigo-400">{show ? 'Hide' : 'Review'} answers</button>
         </div>
         {a.retake_authorization && <div className="text-[11px] text-amber-300 mt-1">Retake authorized by {a.retake_authorization.admin}: {a.retake_authorization.reason}</div>}
         {a.incidents?.length > 0 && <div className="mt-1 text-[11px] text-amber-200">Activity: {a.incidents.map((i, k) => `${i.event_type} (${i.duration_seconds}s→${i.outcome})`).join(', ')}</div>}
