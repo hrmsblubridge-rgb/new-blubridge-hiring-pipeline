@@ -20,7 +20,10 @@ from passlib.context import CryptContext
 
 log = logging.getLogger("assessments")
 
-ASSESSMENTS_ENABLED = os.environ.get("ASSESSMENTS_ENABLED", "true").lower() == "true"
+# Fail-safe default: when the env var is ABSENT the module stays DISABLED, so a
+# production environment that never sets it can never silently enable assessments.
+# Development enables it explicitly via backend/.env (ASSESSMENTS_ENABLED="true").
+ASSESSMENTS_ENABLED = os.environ.get("ASSESSMENTS_ENABLED", "false").lower() == "true"
 _JWT_SECRET = os.environ.get("JWT_SECRET", "")
 _JWT_ALG = "HS256"
 _CAND_TOKEN_HOURS = 8

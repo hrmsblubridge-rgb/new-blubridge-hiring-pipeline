@@ -57,3 +57,9 @@ No negative/partial marks, no AI/manual grading. Shuffled questions keep their c
   candidate dashboard) → fixed → iteration_75 **100% pass**. Hiring-website regression spot-check passed.
 - Note: a second participation can be blocked by design when a round's unseen-question pool is exhausted
   (strict no-repeat). Add more questions to that round to allow full re-participation.
+
+## 2026-12-02 — Final acceptance verification
+- Full acceptance suite `tests/test_assessments_acceptance.py`: **36/36 pass** (round creation w/ MCQ+non-MCQ+image+category+exact answer+messages+form; multi-round campaign; IST date gate before/after/today; R1 then R2 same day with independent timers; strict 1/0 MCQ + case-sensitive exact scoring; 5s inactivity auto-submit preserving saved + unanswered; candidate cannot self-repeat/self-join/self-retake; admin authorizations w/ mandatory reason; cross-round & cross-participation no-repeat; consolidated one-row-per-participation + XLSX/CSV columns; review queue; preview + tokenized preview; answer summary; direct-API bypass + candidate isolation 404).
+- Persistence: uploaded question image + CSV bulk-imported question **survive a full backend restart** (served 200 from MongoDB; no ephemeral filesystem).
+- **Feature-flag hardening (safety):** `ASSESSMENTS_ENABLED` default changed from `"true"` → `"false"` in `assessments/common.py`, so a production env that never sets the var stays DISABLED (fail-closed). Dev remains enabled via `backend/.env` (`ASSESSMENTS_ENABLED="true"`). Verified: absent var → flag False; guards `require_admin`/`require_candidate` and all public endpoints → 404 when disabled. Production `.env`/data untouched.
+- Hiring-website regression: SPOT-CHECK only (not the full ~100-file suite): core endpoints /me, /summary, /job-roles, /applicants, /data/registered, /attended → 200 authenticated; /summary → 401 unauthenticated. Assessment module isolated.
