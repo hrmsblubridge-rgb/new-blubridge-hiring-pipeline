@@ -173,7 +173,7 @@ function RoundQuestions({ rid }) {
         <div>
             <div className="flex justify-between mb-4"><p className="text-sm text-zinc-400">{list.length} questions</p>
                 <div className="flex gap-2">
-                    <button onClick={() => setBulk(true)} className="px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm">Bulk Import</button>
+                    <button onClick={() => setBulk(true)} data-testid="open-bulk-import" className="px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm">Bulk Import</button>
                     <button onClick={() => setEditing(emptyQ(rid))} data-testid="add-question-btn" className="px-3 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium flex items-center gap-1"><Plus size={14} /> Add</button></div></div>
             <div className="space-y-2" data-testid="questions-list">
                 {list.map(q => (
@@ -245,12 +245,14 @@ function RoundImages({ rid }) {
             reader.readAsDataURL(file);
         });
     };
+    const del = async (id) => { try { await ax.delete(`/rounds/${rid}/images/${id}`); load(); } catch (er) { toast.error('Could not remove'); } };
     return (<div className="bg-zinc-900 border border-zinc-800 rounded-lg p-3" data-testid="round-image-library">
         <div className="flex items-center justify-between mb-2"><span className="text-xs font-medium text-zinc-300">Round Image Library ({imgs.length})</span>
             <label className="text-xs px-3 py-1.5 bg-indigo-700 hover:bg-indigo-600 rounded cursor-pointer" data-testid="bulk-image-upload">Upload Images<input type="file" accept="image/*" multiple className="hidden" onChange={upload} /></label></div>
         <p className="text-[11px] text-zinc-500 mb-2">Reference these by their exact filename in the <code>image_filename</code> column. Duplicate filenames are rejected.</p>
-        <div className="flex flex-wrap gap-2">{imgs.map(im => (<div key={im.id} className="text-center" data-testid={`lib-img-${im.filename}`}>
-            <img src={imgSrc(im.url)} alt={im.filename} className="h-14 w-14 object-cover rounded border border-zinc-700" />
+        <div className="flex flex-wrap gap-2">{imgs.map(im => (<div key={im.id} className="text-center relative group" data-testid={`lib-img-${im.filename}`} title={im.filename}>
+            <img src={imgSrc(im.url)} alt={im.filename} title={im.filename} className="h-14 w-14 object-cover rounded border border-zinc-700" />
+            <button onClick={() => del(im.id)} data-testid={`del-img-${im.id}`} className="absolute -top-1 -right-1 bg-rose-600 text-white rounded-full w-4 h-4 text-[10px] leading-none hidden group-hover:block">×</button>
             <div className="text-[10px] text-zinc-400 mt-0.5 max-w-[56px] truncate">{im.filename}</div></div>))}
             {imgs.length === 0 && <span className="text-xs text-zinc-600">No images uploaded yet.</span>}</div>
     </div>);

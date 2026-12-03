@@ -1595,6 +1595,17 @@ async def upload_image_persistent(request: Request):
     return {"image_url": url, "image_id": iid, "filename": filename or None}
 
 
+@admin_router.delete("/rounds/{rid}/images/{image_id}")
+async def delete_round_image(rid: str, image_id: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    res = await db.at_images.delete_one({"_id": C.oid(image_id), "round_id": rid})
+    if not res.deleted_count:
+        raise HTTPException(404, "Image not found")
+    await C.audit("image.delete", admin, image_id=image_id, round_id=rid)
+    return {"ok": True}
+
+
 @admin_router.get("/rounds/{rid}/images")
 async def list_round_images(rid: str, request: Request):
     await C.require_admin(request)

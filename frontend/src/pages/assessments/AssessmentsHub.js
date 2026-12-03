@@ -201,8 +201,8 @@ function CandidatesTab() {
                     <button onClick={() => setAdd(true)} data-testid="add-candidate-btn" className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium flex items-center gap-1"><Plus size={14} /> Add Candidate</button></div>}
             </div>
             {cid && <div className="flex gap-2 mb-4 flex-wrap items-center">
-                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp + ' pl-8 w-56'} placeholder="Search name / email / phone" value={q} data-testid="cand-search" onChange={e => setQ(e.target.value)} /></div>
-                <select className={inp + ' w-44'} value={statusF} data-testid="cand-status-filter" onChange={e => setStatusF(e.target.value)}>
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone" value={q} data-testid="cand-search" onChange={e => setQ(e.target.value)} /></div>
+                <select className={inp.replace('w-full', '') + ' w-44'} value={statusF} data-testid="cand-status-filter" onChange={e => setStatusF(e.target.value)}>
                     <option value="">All candidates</option><option value="attended">Attended</option><option value="not_attended">Not attended</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select>
                 <span className="text-xs text-zinc-500 ml-auto">{total} candidate(s)</span>
             </div>}
@@ -213,7 +213,7 @@ function CandidatesTab() {
                     <tbody>{list.map(c => (<tr key={c.id} className="border-b border-zinc-900" data-testid={`candidate-${c.id}`}>
                         <td className="py-2.5 pr-4">{c.name}{c.archived && <span className="ml-2 text-[10px] text-zinc-500">(archived)</span>}</td><td className="pr-4 text-zinc-400">{c.email}</td>
                         <td className="pr-4 text-xs text-zinc-400">{c.use_phone_as_password === true ? 'Phone' : c.use_phone_as_password === false ? 'Password' : 'Default'}</td>
-                        <td className="pr-4"><input type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onBlur={e => { if (e.target.value && e.target.value !== (c.test_date || '')) setDate(c.id, e.target.value); }} className={inp + ' !py-1 !px-2 w-40'} /></td>
+                        <td className="pr-4"><input key={`td-${c.id}-${c.test_date || ''}`} type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onBlur={e => { if (e.target.value && e.target.value !== (c.test_date || '')) setDate(c.id, e.target.value); }} className={inp + ' !py-1 !px-2 w-40'} /></td>
                         <td className="pr-4 text-xs">{c.attended ? <span className="text-emerald-400">{c.status}</span> : <span className="text-zinc-500">not attended</span>}</td>
                         <td className="text-right whitespace-nowrap">
                             <button onClick={() => setEdit(c)} data-testid={`edit-${c.id}`} className="text-xs text-sky-400 mr-3">Edit</button>
@@ -223,9 +223,9 @@ function CandidatesTab() {
                         </td></tr>))}</tbody>
                 </table></div>)}
             {pages > 1 && <div className="flex items-center gap-3 justify-end mt-4 text-sm">
-                <button disabled={page <= 1} onClick={() => setPage(p => p - 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Prev</button>
+                <button disabled={page <= 1} data-testid="cand-prev" onClick={() => setPage(p => p - 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Prev</button>
                 <span className="text-zinc-500">Page {page} / {pages}</span>
-                <button disabled={page >= pages} onClick={() => setPage(p => p + 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Next</button></div>}
+                <button disabled={page >= pages} data-testid="cand-next" onClick={() => setPage(p => p + 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Next</button></div>}
             {add && <AddCandidate cid={cid} onClose={() => { setAdd(false); load(); }} onCred={setCred} />}
             {bulk && <BulkCandidate cid={cid} onClose={() => { setBulk(false); load(); }} />}
             {edit && <EditCandidate cand={edit} onClose={() => { setEdit(null); load(); }} />}
@@ -296,9 +296,12 @@ function BulkCandidate({ cid, onClose }) {
         <input type="file" accept=".csv,.xlsx" onChange={pick} data-testid="bulk-cand-file" className="text-xs text-zinc-400" />
         {fileB64 && !result && <button onClick={validate} className="w-full mt-3 py-2.5 bg-indigo-700 rounded font-medium" data-testid="bulk-cand-validate">Validate & Preview</button>}
         {result && <div className="mt-4 text-sm" data-testid="bulk-cand-preview">
-            <div className="text-emerald-400">Valid: {result.valid_count} · Errors: {result.error_count} · of {result.total_rows} rows</div>
+            <div className="text-emerald-300 font-medium">Valid: {result.valid_count} · Errors: {result.error_count} · of {result.total_rows} rows</div>
+            {result.valid.length > 0 && <div className="mt-2 max-h-40 overflow-y-auto border border-zinc-800 rounded">
+                <table className="w-full text-xs"><thead><tr className="text-left text-zinc-400 border-b border-zinc-800"><th className="py-1 px-2">Row</th><th className="px-2">Name</th><th className="px-2">Email</th><th className="px-2">Campaign</th><th className="px-2">Date</th><th className="px-2">Login</th><th className="px-2">Password</th></tr></thead>
+                <tbody>{result.valid.map((v, i) => (<tr key={i} className="border-b border-zinc-900"><td className="py-1 px-2 text-zinc-500">{v.row}</td><td className="px-2">{v.name}</td><td className="px-2 text-zinc-400">{v.email}</td><td className="px-2">{v.campaign_name}</td><td className="px-2">{v.test_date}</td><td className="px-2">{v.use_phone_as_password === true ? 'Phone' : v.use_phone_as_password === false ? 'Password' : 'Default'}</td><td className="px-2 text-zinc-500">{v.password_masked || '—'}</td></tr>))}</tbody></table></div>}
             {result.errors.length > 0 && <div className="mt-2 max-h-40 overflow-y-auto text-xs text-rose-300 space-y-1">{result.errors.map((e, i) => <div key={i}>Row {e.row}: {e.error}</div>)}</div>}
-            {result.valid_count > 0 && <button onClick={confirm} className="w-full mt-3 py-2.5 bg-emerald-700 rounded font-medium" data-testid="bulk-cand-confirm">Confirm Import ({result.valid_count})</button>}
+            {result.valid_count > 0 && <button onClick={confirm} className="w-full mt-3 py-2.5 bg-emerald-700 rounded font-medium text-white" data-testid="bulk-cand-confirm">Confirm Import ({result.valid_count})</button>}
         </div>}
     </Modal>);
 }

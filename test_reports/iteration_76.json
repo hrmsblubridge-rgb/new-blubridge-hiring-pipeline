@@ -1,0 +1,44 @@
+{
+  "summary": "Frontend E2E of the BluBridge Online Assessment ENHANCEMENT on the public URL (dev DB hiring_ai_testing). All 8 requested flows work end to end, with no page errors. Two functional gaps and some UI polish items were found. (1) Add Candidate shows the Name/Email/Registered Phone/Assigned Test Date (IST) fields and the 'Use Phone Number as Password' dropdown. Choosing No reveals cand-password, and saving without it is blocked with a toast. A Yes candidate saved with no temp-password modal. (2) Candidate PHONE login: after blur the label becomes 'Registered Phone' (type=text). Phone 9876543299 reaches the dashboard, and a wrong phone shows the generic 'Invalid credentials. Please check your details and try again.' (3) PASSWORD login: the label is 'Password' (type=password). TestPass2026! reaches the dashboard, and a wrong password shows the same generic error. (4) Search by name, email and phone each returned 1 row. The status filter returned 0/3/0/0/3 rows for attended/not_attended/in_progress/completed/all. The Edit modal prefills and saves the date and login mode (DB verified), and the Login column updates. Archive gives the toast 'Archived (history preserved)', the row leaves the list, and login for the archived candidate is rejected. (5) Bulk Upload: both samples return 200 with the attachment header. A 3-row CSV gave 'Valid: 2 · Errors: 1 · of 3 rows' and 'Row 4: Campaign name 'Nonsense Campaign XYZ' not found', with the campaign name matched case-insensitively. Confirm imported exactly 2, and both imported candidates can log in (YES by phone, NO by password). (6) Question Bulk Import: both samples return 200. Upload Images accepted 2 PNGs and showed thumbnails (naturalWidth 40) with filenames. Re-uploading the same file was rejected with the toast 'An image named ... already exists in this round'. The question CSV gave 'Created: 1 ... of 2 rows' and 'Row 3: Image 'does_not_exist_1203.png' is not in this round's image library'. (7) Results: 4 rows, search 'retest' gave 2 rows, the outcome filters work, the 3 exports return 200, and Review Queue loads. (8) /home loads after admin login.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "(missing) DELETE /api/assess/admin/rounds/{rid}/images/{id}", "issue": "No way to remove a library image. The duplicate-filename error says 'Rename it or remove the existing one', but there is no remove endpoint and no remove button."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "CandidatesTab row test-date input (AssessmentsHub.js line 216)", "issue": "After the Edit modal saves a new test date, the row's date input keeps showing the OLD date. It uses an uncontrolled defaultValue inside a row keyed by c.id, so it never re-renders. Reproduced: edited to 2026-12-05 and got the toast 'Saved'. The table still showed 12/03/2026 while the DB and the reopened modal showed 2026-12-05. Fix: key the input on `${c.id}-${c.test_date}` or make it controlled.", "selector": "[data-testid=test-date-<id>]", "priority": "MEDIUM"},
+      {"component": "BulkCandidate preview", "issue": "The requirement says Validate & Preview shows masked passwords. The API returns valid[] with password_masked, but the UI renders only the counts and the errors. No valid-row preview table is shown, so masked passwords never appear.", "selector": "[data-testid=bulk-cand-preview]", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Candidate List filters", "issues": ["The status filter stretches to full width on its own line. Its class `inp + ' w-44'` still contains w-full. Use inp.replace('w-full','w-44') as the Results tab does."]},
+      {"screen": "Bulk Upload Candidates / Bulk Import Questions result", "issues": ["The row-error text (text-rose-300) and the 'Valid/Created' text (text-emerald-400) have low contrast on the light beige modal background the admin shell applies. Use rose-600/700 and emerald-700."]},
+      {"screen": "Round Image Library", "issues": ["Filename captions are truncated to 56px ('test_ui_im…') and have no title tooltip. Admins cannot see the exact filename they must use in image_filename."]},
+      {"screen": "Candidate login", "issues": ["The label and input type only switch after the async /public/login-method call returns following email blur. For a moment the field still shows 'Password'/type=password while the user is typing the phone. It works functionally."]},
+      {"screen": "Add/Edit Candidate", "issues": ["The date fields use the native browser date picker, not the shadcn calendar (consistent with the rest of the module)."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/cleanup_iter76_ui.py"],
+  "action_items": [
+    "Fix the stale test-date cell after an Edit modal save in CandidatesTab: key the input on the date or make it controlled.",
+    "Render the valid-row preview (name/email/campaign/test_date/mode/password_masked) in the BulkCandidate Validate & Preview step.",
+    "Add a remove-image action (endpoint + button) to the Round Image Library, or change the duplicate error text.",
+    "Fix the status-filter width (w-full conflict) and raise the contrast of the error/success text in the bulk modals.",
+    "Add data-testid to the Prev/Next pagination buttons and the 'Bulk Import' button in RoundQuestions. Add title={filename} to the library thumbnails."
+  ],
+  "critical_code_review_comments": [
+    "AssessmentsHub.js CandidatesTab search is not debounced: every keystroke fires GET /candidates. The Results tab already debounces at 350ms.",
+    "Archived candidates are excluded from the list, and there is no 'show archived' filter, so the '(archived)' badge in the row markup is unreachable dead UI.",
+    "The 'Reissue' button shows for every candidate when the campaign default is password, including YES (phone-mode) candidates, where reissuing a temp password is confusing.",
+    "EditCandidate sends the whole form, including an empty password. Switching an existing YES candidate to NO without a password is not validated client-side (the backend behaviour was not checked in the UI).",
+    "Pagination was NOT exercised: no campaign has more than 25 active candidates (max is 2). It was verified by code review only (pages>1 gating and Prev/Next)."
+  ],
+  "updated_files": ["/app/backend/tests/cleanup_iter76_ui.py"],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "92% (all requested flows pass; 2 medium UI gaps, pagination untested due to data volume)"},
+  "seed_data_creation": "Created TEST_UI Yes Phone (add form), TEST_Bulk Yes and TEST_Bulk No (bulk import), and 1 question 'TEST_UI image question 1203' in ENHUI Round. All were deleted by id via cleanup_iter76_ui.py. NOT removable (no endpoint): 2 library images, test_ui_img_a.png and test_ui_img_b.png, remain in ENHUI Round 6b117e0bd61e8b7faf997b78. The provided YES/NO candidates were not modified.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Admin login is at /login, then go to /assessments. Login with the given credentials works: phone1796308491@t.dev / 9876543299 and pass1796308491@t.dev / TestPass2026!, both dated 2026-12-03 IST. ENHUI Round's image library now holds test_ui_img_a.png and test_ui_img_b.png, so re-uploading those names will be rejected as duplicates; use new filenames. window.open sample downloads do not emit Playwright download events, so verify them with fetch(location.origin+'/api/assess/admin/.../sample.csv', {credentials:'include'}). Testing pagination needs more than 25 candidates in one campaign."
+}
