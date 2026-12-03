@@ -165,44 +165,70 @@ function CampaignPicker({ value, onChange, testid }) {
 function CandidatesTab() {
     const [cid, setCid] = useState('');
     const [list, setList] = useState([]);
+    const [total, setTotal] = useState(0);
+    const [page, setPage] = useState(1);
+    const [q, setQ] = useState('');
+    const [statusF, setStatusF] = useState('');
     const [rounds, setRounds] = useState([]);
     const [add, setAdd] = useState(false);
     const [bulk, setBulk] = useState(false);
     const [cred, setCred] = useState(null);
     const [authz, setAuthz] = useState(null);
+    const [edit, setEdit] = useState(null);
     const [method, setMethod] = useState('password');
+    const pageSize = 25;
     const load = useCallback(async () => {
         if (!cid) { setList([]); return; }
         try {
-            const [c, det] = await Promise.all([ax.get(`/campaigns/${cid}/candidates`), ax.get(`/campaigns/${cid}`)]);
-            setList(c.data.candidates || []); setMethod(det.data.login_method); setRounds(det.data.rounds || []);
+            const [c, det] = await Promise.all([
+                ax.get(`/campaigns/${cid}/candidates`, { params: { q, status: statusF, page, page_size: pageSize } }),
+                ax.get(`/campaigns/${cid}`)]);
+            setList(c.data.candidates || []); setTotal(c.data.total || 0);
+            setMethod(det.data.login_method); setRounds(det.data.rounds || []);
         } catch (e) { err(e); }
-    }, [cid]);
+    }, [cid, q, statusF, page]);
     useEffect(() => { load(); }, [load]);
+    useEffect(() => { setPage(1); }, [cid, q, statusF]);
     const reissue = async (id) => { try { const r = await ax.post(`/candidates/${id}/reissue-password`); setCred(r.data.temp_password); } catch (e) { err(e); } };
     const setDate = async (id, test_date) => { if (!test_date) return; try { await ax.post(`/candidates/${id}/test-date`, { test_date }); toast.success('Test date saved'); load(); } catch (e) { err(e); } };
+    const archive = async (id) => { try { await ax.post(`/candidates/${id}/archive`); toast.success('Archived (history preserved)'); load(); } catch (e) { err(e); } };
+    const pages = Math.max(1, Math.ceil(total / pageSize));
     return (
         <div>
-            <div className="flex justify-between items-center mb-5 gap-3 flex-wrap">
+            <div className="flex justify-between items-center mb-4 gap-3 flex-wrap">
                 <CampaignPicker value={cid} onChange={setCid} testid="cand-campaign-picker" />
-                {cid && <div className="flex gap-2"><button onClick={() => setBulk(true)} className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm">Bulk Upload</button>
+                {cid && <div className="flex gap-2"><button onClick={() => setBulk(true)} data-testid="bulk-upload-btn" className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-sm">Bulk Upload</button>
                     <button onClick={() => setAdd(true)} data-testid="add-candidate-btn" className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium flex items-center gap-1"><Plus size={14} /> Add Candidate</button></div>}
             </div>
+            {cid && <div className="flex gap-2 mb-4 flex-wrap items-center">
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp + ' pl-8 w-56'} placeholder="Search name / email / phone" value={q} data-testid="cand-search" onChange={e => setQ(e.target.value)} /></div>
+                <select className={inp + ' w-44'} value={statusF} data-testid="cand-status-filter" onChange={e => setStatusF(e.target.value)}>
+                    <option value="">All candidates</option><option value="attended">Attended</option><option value="not_attended">Not attended</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select>
+                <span className="text-xs text-zinc-500 ml-auto">{total} candidate(s)</span>
+            </div>}
             {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to manage its candidates.</div> :
-                list.length === 0 ? <div className="text-center py-16 text-zinc-600">No candidates assigned.</div> : (
+                list.length === 0 ? <div className="text-center py-16 text-zinc-600">No candidates found.</div> : (
                 <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="candidates-table">
-                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Test Date (IST)</th><th className="pr-4">Participations</th><th className="pr-4">Attempts</th><th></th></tr></thead>
+                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Login</th><th className="pr-4">Test Date (IST)</th><th className="pr-4">Status</th><th></th></tr></thead>
                     <tbody>{list.map(c => (<tr key={c.id} className="border-b border-zinc-900" data-testid={`candidate-${c.id}`}>
-                        <td className="py-2.5 pr-4">{c.name}</td><td className="pr-4 text-zinc-400">{c.email}</td>
+                        <td className="py-2.5 pr-4">{c.name}{c.archived && <span className="ml-2 text-[10px] text-zinc-500">(archived)</span>}</td><td className="pr-4 text-zinc-400">{c.email}</td>
+                        <td className="pr-4 text-xs text-zinc-400">{c.use_phone_as_password === true ? 'Phone' : c.use_phone_as_password === false ? 'Password' : 'Default'}</td>
                         <td className="pr-4"><input type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onBlur={e => { if (e.target.value && e.target.value !== (c.test_date || '')) setDate(c.id, e.target.value); }} className={inp + ' !py-1 !px-2 w-40'} /></td>
-                        <td className="pr-4">{c.participation_count ?? 0}</td><td className="pr-4">{c.attempt_count}</td>
+                        <td className="pr-4 text-xs">{c.attended ? <span className="text-emerald-400">{c.status}</span> : <span className="text-zinc-500">not attended</span>}</td>
                         <td className="text-right whitespace-nowrap">
+                            <button onClick={() => setEdit(c)} data-testid={`edit-${c.id}`} className="text-xs text-sky-400 mr-3">Edit</button>
                             <button onClick={() => setAuthz(c)} data-testid={`authorize-${c.id}`} className="text-xs text-amber-400 inline-flex items-center gap-1 mr-3"><ShieldCheck size={13} /> Authorize</button>
-                            {method === 'password' && <button onClick={() => reissue(c.id)} className="text-xs text-indigo-400 inline-flex items-center gap-1"><Key size={13} /> Reissue</button>}
+                            {method === 'password' && <button onClick={() => reissue(c.id)} className="text-xs text-indigo-400 inline-flex items-center gap-1 mr-3"><Key size={13} /> Reissue</button>}
+                            {!c.archived && <button onClick={() => archive(c.id)} data-testid={`archive-${c.id}`} className="text-xs text-rose-400">Archive</button>}
                         </td></tr>))}</tbody>
                 </table></div>)}
+            {pages > 1 && <div className="flex items-center gap-3 justify-end mt-4 text-sm">
+                <button disabled={page <= 1} onClick={() => setPage(p => p - 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Prev</button>
+                <span className="text-zinc-500">Page {page} / {pages}</span>
+                <button disabled={page >= pages} onClick={() => setPage(p => p + 1)} className="px-3 py-1.5 bg-zinc-800 rounded disabled:opacity-40">Next</button></div>}
             {add && <AddCandidate cid={cid} onClose={() => { setAdd(false); load(); }} onCred={setCred} />}
             {bulk && <BulkCandidate cid={cid} onClose={() => { setBulk(false); load(); }} />}
+            {edit && <EditCandidate cand={edit} onClose={() => { setEdit(null); load(); }} />}
             {authz && <AuthorizeModal cid={cid} cand={authz} rounds={rounds} onClose={() => { setAuthz(null); load(); }} />}
             {cred && <Modal title="Temporary Password" onClose={() => setCred(null)}><code className="block bg-zinc-900 border border-zinc-800 rounded px-4 py-3 text-indigo-300 text-lg" data-testid="temp-password">{cred}</code>
                 <button onClick={() => setCred(null)} className="w-full mt-4 py-2.5 bg-zinc-800 rounded">Done</button></Modal>}
@@ -211,24 +237,70 @@ function CandidatesTab() {
 }
 
 function AddCandidate({ cid, onClose, onCred }) {
-    const [f, setF] = useState({ name: '', email: '', phone: '', job_role: '', test_date: '' });
-    const save = async () => { try { const r = await ax.post(`/campaigns/${cid}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); } };
+    const [f, setF] = useState({ name: '', email: '', phone: '', job_role: '', test_date: '', use_phone_as_password: true, password: '' });
+    const save = async () => {
+        if (!f.name || !f.email || !f.phone || !f.test_date) { toast.error('Name, email, phone and test date are required'); return; }
+        if (f.use_phone_as_password === false && !f.password) { toast.error('A separate password is required when "Use phone as password" is No'); return; }
+        try { const r = await ax.post(`/campaigns/${cid}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); }
+    };
     return (<Modal title="Add Candidate" onClose={onClose}>
-        <Field label="Name *"><input className={inp} data-testid="cand-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
-        <Field label="Email *"><input className={inp} data-testid="cand-email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
-        <Field label="Phone"><input className={inp} data-testid="cand-phone" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
-        <Field label="Assigned Test Date (IST)"><input type="date" className={inp} data-testid="cand-test-date" value={f.test_date} onChange={e => setF({ ...f, test_date: e.target.value })} /></Field>
+        <Field label="Candidate Name *"><input className={inp} data-testid="cand-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+        <Field label="Email Address *"><input className={inp} data-testid="cand-email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
+        <Field label="Registered Phone Number *"><input className={inp} data-testid="cand-phone" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
+        <Field label="Assigned Test Date (IST) *"><input type="date" className={inp} data-testid="cand-test-date" value={f.test_date} onChange={e => setF({ ...f, test_date: e.target.value })} /></Field>
+        <Field label="Use Phone Number as Password">
+            <select className={inp} data-testid="cand-use-phone" value={f.use_phone_as_password ? 'yes' : 'no'} onChange={e => setF({ ...f, use_phone_as_password: e.target.value === 'yes' })}>
+                <option value="yes">Yes — registered phone is the password</option>
+                <option value="no">No — set a separate test password</option>
+            </select></Field>
+        {f.use_phone_as_password === false && <Field label="Separate Test Password *"><input className={inp} data-testid="cand-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} /></Field>}
         <button onClick={save} data-testid="save-candidate" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Add Candidate</button></Modal>);
 }
-function BulkCandidate({ cid, onClose }) {
-    const [text, setText] = useState('');
-    const run = async () => {
-        const rows = text.split('\n').map(l => l.trim()).filter(Boolean).map(l => { const [name, email, phone, test_date] = l.split(',').map(x => (x || '').trim()); return { name, email, phone, test_date }; });
-        try { const r = await ax.post(`/campaigns/${cid}/candidates/bulk`, { candidates: rows }); toast.success(`Added ${r.data.created_count}, skipped ${r.data.skipped}`); onClose(); } catch (e) { err(e); }
+
+function EditCandidate({ cand, onClose }) {
+    const [f, setF] = useState({ name: cand.name || '', email: cand.email || '', phone: cand.phone || '', test_date: cand.test_date || '', use_phone_as_password: cand.use_phone_as_password, password: '' });
+    const save = async () => {
+        try { await ax.patch(`/candidates/${cand.id}`, f); toast.success('Saved'); onClose(); } catch (e) { err(e); }
     };
-    return (<Modal title="Bulk Upload Candidates" onClose={onClose} wide><p className="text-xs text-zinc-500 mb-2">One per line: <code>Name, email@x.com, 9999999999, 2026-12-10</code> (phone & date optional)</p>
-        <textarea className={inp + ' font-mono text-xs'} rows={8} value={text} onChange={e => setText(e.target.value)} data-testid="bulk-cand-text" />
-        <button onClick={run} className="w-full mt-4 py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium" data-testid="bulk-cand-submit">Upload</button></Modal>);
+    return (<Modal title={`Edit · ${cand.name}`} onClose={onClose}>
+        <Field label="Name"><input className={inp} data-testid="edit-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+        <Field label="Email"><input className={inp} value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
+        <Field label="Phone"><input className={inp} value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
+        <Field label="Test Date (IST)"><input type="date" className={inp} data-testid="edit-test-date" value={f.test_date} onChange={e => setF({ ...f, test_date: e.target.value })} /></Field>
+        <Field label="Use Phone as Password"><select className={inp} data-testid="edit-use-phone" value={f.use_phone_as_password ? 'yes' : f.use_phone_as_password === false ? 'no' : 'default'} onChange={e => setF({ ...f, use_phone_as_password: e.target.value === 'yes' ? true : e.target.value === 'no' ? false : null })}>
+            <option value="default">Campaign default</option><option value="yes">Yes — phone</option><option value="no">No — separate password</option></select></Field>
+        <Field label="Reset Password (optional)"><input className={inp} data-testid="edit-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} placeholder="Leave blank to keep current" /></Field>
+        <button onClick={save} data-testid="save-edit" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Save Changes</button></Modal>);
+}
+
+function BulkCandidate({ cid, onClose }) {
+    const [result, setResult] = useState(null);
+    const [fileB64, setFileB64] = useState(null);
+    const [fileName, setFileName] = useState('');
+    const pick = (e) => {
+        const file = e.target.files?.[0]; if (!file) return;
+        setFileName(file.name);
+        const reader = new FileReader();
+        reader.onload = () => { setFileB64(reader.result); setResult(null); };
+        reader.readAsDataURL(file);
+    };
+    const dl = (ext) => window.open(`${API}/api/assess/admin/candidates/sample.${ext}`, '_blank');
+    const validate = async () => { try { const r = await ax.post('/candidates/import/validate', { filename: fileName, content_b64: fileB64 }); setResult({ ...r.data, phase: 'preview' }); } catch (e) { err(e); } };
+    const confirm = async () => { try { const r = await ax.post('/candidates/import/confirm', { filename: fileName, content_b64: fileB64 }); toast.success(`Imported ${r.data.created}`); onClose(); } catch (e) { err(e); } };
+    return (<Modal title="Bulk Upload Candidates" onClose={onClose} wide>
+        <div className="flex gap-2 mb-3">
+            <button onClick={() => dl('csv')} className="text-xs px-3 py-2 bg-zinc-800 rounded" data-testid="dl-sample-csv">Download Sample CSV</button>
+            <button onClick={() => dl('xlsx')} className="text-xs px-3 py-2 bg-zinc-800 rounded" data-testid="dl-sample-xlsx">Download Sample Excel</button>
+        </div>
+        <p className="text-xs text-zinc-500 mb-2">Columns: name, email, phone, campaign_id, campaign_name, test_date, use_phone_as_password (YES/NO), password. Campaign name is matched case-insensitively.</p>
+        <input type="file" accept=".csv,.xlsx" onChange={pick} data-testid="bulk-cand-file" className="text-xs text-zinc-400" />
+        {fileB64 && !result && <button onClick={validate} className="w-full mt-3 py-2.5 bg-indigo-700 rounded font-medium" data-testid="bulk-cand-validate">Validate & Preview</button>}
+        {result && <div className="mt-4 text-sm" data-testid="bulk-cand-preview">
+            <div className="text-emerald-400">Valid: {result.valid_count} · Errors: {result.error_count} · of {result.total_rows} rows</div>
+            {result.errors.length > 0 && <div className="mt-2 max-h-40 overflow-y-auto text-xs text-rose-300 space-y-1">{result.errors.map((e, i) => <div key={i}>Row {e.row}: {e.error}</div>)}</div>}
+            {result.valid_count > 0 && <button onClick={confirm} className="w-full mt-3 py-2.5 bg-emerald-700 rounded font-medium" data-testid="bulk-cand-confirm">Confirm Import ({result.valid_count})</button>}
+        </div>}
+    </Modal>);
 }
 
 function AuthorizeModal({ cid, cand, rounds, onClose }) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -98,8 +99,20 @@ class CandidateIn(BaseModel):
     phone: str = ""
     job_role: str = ""
     test_date: Optional[str] = None     # IST calendar date YYYY-MM-DD
+    use_phone_as_password: Optional[bool] = None   # True=phone, False=separate password, None=campaign default
+    password: Optional[str] = None      # required when use_phone_as_password is False
     applicant_ref: Optional[str] = None
     metadata: Dict[str, Any] = {}
+
+
+class CandidateEditIn(BaseModel):
+    name: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    job_role: Optional[str] = None
+    test_date: Optional[str] = None
+    use_phone_as_password: Optional[bool] = None
+    password: Optional[str] = None      # when provided, resets the separate password
 
 
 class StatusIn(BaseModel):
@@ -657,6 +670,8 @@ def _candidate_out(c: Dict[str, Any], plain_password: Optional[str] = None) -> D
         "name": c.get("name"), "email": c.get("email"), "phone": c.get("phone", ""),
         "job_role": c.get("job_role", ""), "applicant_ref": c.get("applicant_ref"),
         "test_date": c.get("test_date"),
+        "use_phone_as_password": c.get("use_phone_as_password"),
+        "archived": bool(c.get("archived")),
         "created_at": C.iso(c.get("created_at")),
         "has_password": bool(c.get("password_hash")),
     }
@@ -679,12 +694,29 @@ async def _create_candidate(db, campaign_id: str, body: CandidateIn, login_metho
         "campaign_id": campaign_id, "name": body.name, "email": email, "phone": phone,
         "job_role": body.job_role, "applicant_ref": body.applicant_ref,
         "test_date": C.valid_date_str(body.test_date),
+        "use_phone_as_password": body.use_phone_as_password,
+        "archived": False,
         "metadata": body.metadata, "created_at": C.now_utc(), "created_by": admin,
     }
+    # effective method: candidate override wins over campaign default
+    if body.use_phone_as_password is True:
+        method = "phone"
+    elif body.use_phone_as_password is False:
+        method = "password"
+    else:
+        method = login_method
     plain = None
-    if login_method == "password":
-        plain = C.gen_password()
-        doc["password_hash"] = C.hash_password(plain)
+    if method == "phone":
+        if not phone:
+            raise HTTPException(400, "A registered phone number is required for phone-as-password login")
+    elif method == "password":
+        if body.password:
+            doc["password_hash"] = C.hash_password(body.password)
+        elif body.use_phone_as_password is False:
+            raise HTTPException(400, "A separate password is required when 'Use phone as password' is No")
+        else:
+            plain = C.gen_password()
+            doc["password_hash"] = C.hash_password(plain)
     res = await db.at_candidates.insert_one(doc)
     doc["_id"] = res.inserted_id
     return doc, plain
@@ -729,23 +761,126 @@ async def bulk_candidates(cid: str, request: Request):
 
 
 @admin_router.get("/campaigns/{cid}/candidates")
-async def list_candidates(cid: str, request: Request):
+async def list_candidates(cid: str, request: Request, q: str = Query(""), status: str = Query(""),
+                          date_from: str = Query(""), date_to: str = Query(""),
+                          include_archived: bool = Query(False),
+                          sort_by: str = Query("created_at"), sort_dir: str = Query("desc"),
+                          page: int = Query(1), page_size: int = Query(25)):
     await C.require_admin(request)
     db = C.get_db()
-    docs = await db.at_candidates.find({"campaign_id": cid}).sort("created_at", -1).to_list(100000)
-    # single aggregation for attempt + participation counts (no per-row queries)
+    query: Dict[str, Any] = {"campaign_id": cid}
+    if not include_archived:
+        query["archived"] = {"$ne": True}
+    if q:
+        rx = {"$regex": re.escape(q.strip()), "$options": "i"}
+        query["$or"] = [{"name": rx}, {"email": rx}, {"phone": rx}]
+    if date_from or date_to:
+        dr = {}
+        if C.valid_date_str(date_from):
+            dr["$gte"] = C.valid_date_str(date_from)
+        if C.valid_date_str(date_to):
+            dr["$lte"] = C.valid_date_str(date_to)
+        if dr:
+            query["test_date"] = dr
+    docs = await db.at_candidates.find(query).to_list(100000)
     att_counts = {d["_id"]: d["n"] async for d in db.at_attempts.aggregate(
         [{"$match": {"campaign_id": cid}}, {"$group": {"_id": "$candidate_id", "n": {"$sum": 1}}}])}
     part_counts = {d["_id"]: d["n"] async for d in db.at_participations.aggregate(
         [{"$match": {"campaign_id": cid}}, {"$group": {"_id": "$candidate_id", "n": {"$sum": 1}}}])}
-    out = []
+    part_status = {}
+    async for p in db.at_participations.find({"campaign_id": cid}):
+        part_status.setdefault(p["candidate_id"], []).append(p.get("status"))
+    rows = []
     for c in docs:
         o = _candidate_out(c)
         cidr = C.sid(c["_id"])
         o["attempt_count"] = att_counts.get(cidr, 0)
         o["participation_count"] = part_counts.get(cidr, 0)
-        out.append(o)
-    return {"candidates": out}
+        statuses = part_status.get(cidr, [])
+        o["attended"] = bool(statuses)  # Round 1 started -> participation exists
+        o["status"] = ("completed" if statuses and all(s == "completed" for s in statuses)
+                       else "in_progress" if statuses else "not_started")
+        rows.append(o)
+    if status:
+        rows = [r for r in rows if (r["attended"] if status == "attended"
+                else (not r["attended"]) if status == "not_attended" else r["status"] == status)]
+    rk = sort_by if sort_by in ("name", "email", "test_date", "created_at", "status") else "created_at"
+    rows.sort(key=lambda r: (r.get(rk) or ""), reverse=(sort_dir == "desc"))
+    total = len(rows)
+    page = max(1, page); page_size = max(1, min(200, page_size))
+    start = (page - 1) * page_size
+    return {"candidates": rows[start:start + page_size], "total": total, "page": page, "page_size": page_size}
+
+
+@admin_router.patch("/candidates/{cand_id}")
+async def update_candidate(cand_id: str, body: CandidateEditIn, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    c = await db.at_candidates.find_one({"_id": C.oid(cand_id)})
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    upd: Dict[str, Any] = {"updated_at": C.now_utc()}
+    changed_cred = False
+    if body.name is not None:
+        upd["name"] = body.name
+    if body.email is not None:
+        em = C.norm_email(body.email)
+        if em != c.get("email") and await db.at_candidates.find_one({"campaign_id": c["campaign_id"], "email": em}):
+            raise HTTPException(409, "Another candidate with that email is already in this campaign")
+        upd["email"] = em
+    if body.phone is not None:
+        upd["phone"] = C.norm_phone(body.phone)
+    if body.job_role is not None:
+        upd["job_role"] = body.job_role
+    if body.test_date is not None:
+        upd["test_date"] = C.valid_date_str(body.test_date)
+    if body.use_phone_as_password is not None and body.use_phone_as_password != c.get("use_phone_as_password"):
+        upd["use_phone_as_password"] = body.use_phone_as_password
+        changed_cred = True
+        if body.use_phone_as_password is False and not body.password and not c.get("password_hash"):
+            raise HTTPException(400, "A separate password is required when switching to 'No'")
+        if body.use_phone_as_password is True and not (upd.get("phone") or c.get("phone")):
+            raise HTTPException(400, "A registered phone number is required for phone-as-password")
+    if body.password:
+        upd["password_hash"] = C.hash_password(body.password)
+        changed_cred = True
+    await db.at_candidates.update_one({"_id": C.oid(cand_id)}, {"$set": upd})
+    if changed_cred:
+        # invalidate stale candidate sessions for this campaign+email
+        await C.audit("candidate.cred_change", admin, candidate_id=cand_id)
+    await C.audit("candidate.update", admin, candidate_id=cand_id, fields=list(upd.keys()))
+    doc = await db.at_candidates.find_one({"_id": C.oid(cand_id)})
+    return _candidate_out(doc)
+
+
+@admin_router.post("/candidates/{cand_id}/archive")
+async def archive_candidate(cand_id: str, request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    c = await db.at_candidates.find_one({"_id": C.oid(cand_id)})
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    has_history = await db.at_attempts.count_documents({"candidate_id": cand_id}) > 0
+    await db.at_candidates.update_one({"_id": C.oid(cand_id)},
+                                      {"$set": {"archived": True, "archived_at": C.now_utc(), "archived_by": admin}})
+    await C.audit("candidate.archive", admin, candidate_id=cand_id, had_history=has_history)
+    return {"ok": True, "archived": True, "history_preserved": has_history}
+
+
+@admin_router.delete("/candidates/{cand_id}")
+async def delete_candidate(cand_id: str, request: Request):
+    """Permanently remove ONLY an unused assignment (no attempts). Otherwise archive."""
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    c = await db.at_candidates.find_one({"_id": C.oid(cand_id)})
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    if await db.at_attempts.count_documents({"candidate_id": cand_id}) > 0:
+        raise HTTPException(409, "Candidate has assessment history — archive instead to preserve records")
+    await db.at_candidates.delete_one({"_id": C.oid(cand_id)})
+    await db.at_participations.delete_many({"candidate_id": cand_id})
+    await C.audit("candidate.delete_unused", admin, candidate_id=cand_id)
+    return {"ok": True, "deleted": True}
 
 
 @admin_router.post("/candidates/{cand_id}/test-date")
@@ -1214,6 +1349,9 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
 @admin_router.get("/campaigns/{cid}/results-consolidated")
 async def results_consolidated(cid: str, request: Request,
                                q: str = Query(""), outcome: str = Query(""),
+                               date_from: str = Query(""), date_to: str = Query(""),
+                               round_id: str = Query(""), shortlisted: str = Query(""),
+                               submission_reason: str = Query(""), attended: str = Query(""),
                                sort_by: str = Query("candidate_name"), sort_dir: str = Query("asc"),
                                page: int = Query(1), page_size: int = Query(25)):
     await C.require_admin(request)
@@ -1223,9 +1361,25 @@ async def results_consolidated(cid: str, request: Request,
     if q:
         ql = q.strip().lower()
         rows = [r for r in rows if ql in (r["candidate_name"] or "").lower()
-                or ql in (r["candidate_email"] or "").lower()]
+                or ql in (r["candidate_email"] or "").lower() or ql in (r.get("candidate_phone") or "").lower()]
     if outcome:
         rows = [r for r in rows if r["final_outcome"] == outcome]
+    if attended == "attended":
+        rows = [r for r in rows if r["final_outcome"] != "not_started"]
+    elif attended == "not_attended":
+        rows = [r for r in rows if r["final_outcome"] == "not_started"]
+    df, dt = C.valid_date_str(date_from), C.valid_date_str(date_to)
+    if df:
+        rows = [r for r in rows if (r.get("test_date") or "") >= df]
+    if dt:
+        rows = [r for r in rows if (r.get("test_date") or "") <= dt]
+    if round_id:
+        rows = [r for r in rows if (r.get("rounds") or {}).get(round_id)]
+    if shortlisted in ("true", "false"):
+        want = shortlisted == "true"
+        rows = [r for r in rows if any((c or {}).get("shortlisted") is want for c in (r.get("rounds") or {}).values())]
+    if submission_reason:
+        rows = [r for r in rows if any((c or {}).get("submission_reason") == submission_reason for c in (r.get("rounds") or {}).values())]
 
     def _key(r):
         if sort_by == "participation_number":
@@ -1423,12 +1577,36 @@ async def upload_image_persistent(request: Request):
         raise HTTPException(400, "Unsupported image format")
     content_type = "image/" + ("jpeg" if fmt == "jpg" else fmt)
     from bson.binary import Binary
-    doc = {"round_id": round_id, "question_logical_id": question_logical_id,
+    rnd = await db.at_rounds.find_one({"_id": C.oid(round_id)}) if round_id else None
+    slug = C.slugify((rnd or {}).get("name", "")) if rnd else "round"
+    filename = (payload.get("filename") or "").strip()
+    if filename:
+        # round image library: reject duplicate filename (never silently overwrite)
+        if await db.at_images.find_one({"round_id": round_id, "filename": filename}):
+            raise HTTPException(409, f"An image named '{filename}' already exists in this round. Rename it or remove the existing one.")
+    doc = {"round_id": round_id, "round_slug": slug, "filename": filename or None,
+           "question_logical_id": question_logical_id,
            "content_type": content_type, "size": len(raw), "data": Binary(raw),
            "created_at": C.now_utc(), "created_by": admin}
     res = await db.at_images.insert_one(doc)
-    await C.audit("image.upload", admin, image_id=C.sid(res.inserted_id), round_id=round_id)
-    return {"image_url": f"/api/assess/image/{C.sid(res.inserted_id)}", "image_id": C.sid(res.inserted_id)}
+    iid = C.sid(res.inserted_id)
+    url = (f"/api/assess/assets/rounds/{slug}/images/{filename}" if filename else f"/api/assess/image/{iid}")
+    await C.audit("image.upload", admin, image_id=iid, round_id=round_id, filename=filename or None)
+    return {"image_url": url, "image_id": iid, "filename": filename or None}
+
+
+@admin_router.get("/rounds/{rid}/images")
+async def list_round_images(rid: str, request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    out = []
+    async for d in db.at_images.find({"round_id": rid}).sort("created_at", -1):
+        iid = C.sid(d["_id"])
+        fn = d.get("filename")
+        slug = d.get("round_slug") or "round"
+        out.append({"id": iid, "filename": fn, "size": d.get("size"),
+                    "url": (f"/api/assess/assets/rounds/{slug}/images/{fn}" if fn else f"/api/assess/image/{iid}")})
+    return {"images": out}
 
 
 # ═══════════════════════════ bulk question upload (CSV / XLSX) ═══════════════════════════
@@ -1520,6 +1698,13 @@ async def bulk_upload_questions_file(request: Request):
                 correct_answer = (row.get("correct_answer") or row.get("answer") or "")
                 if correct_answer == "":
                     errors.append({"row": rn, "error": "correct_answer is required for non-MCQ"}); continue
+            image_url = ""
+            img_fn = (row.get("image_filename") or "").strip()
+            if img_fn:
+                imgdoc = await db.at_images.find_one({"round_id": round_id, "filename": img_fn})
+                if not imgdoc:
+                    errors.append({"row": rn, "error": f"Image '{img_fn}' is not in this round's image library"}); continue
+                image_url = f"/api/assess/assets/rounds/{imgdoc.get('round_slug') or 'round'}/images/{img_fn}"
             body = QuestionIn(round_id=round_id, text=text, type=qtype, category=category,
                               options=[QuestionOption(**o) for o in opts],
                               correct_option_id=correct_option_id, correct_answer=correct_answer)
@@ -1527,7 +1712,7 @@ async def bulk_upload_questions_file(request: Request):
             await db.at_questions.insert_one({
                 "round_id": round_id, "logical_id": C.new_logical_id(), "version": 1,
                 "text": body.text, "type": body.type, "category": body.category,
-                "image_url": "", "options": [o.dict() for o in body.options],
+                "image_url": image_url, "options": [o.dict() for o in body.options],
                 "correct_option_id": body.correct_option_id, "correct_answer": body.correct_answer,
                 "marks": 1, "active": True,
                 "created_at": C.now_utc(), "created_by": admin, "updated_at": C.now_utc(),
@@ -1540,3 +1725,196 @@ async def bulk_upload_questions_file(request: Request):
     await C.audit("question.bulk_upload", admin, round_id=round_id, created=created)
     return {"created": created, "duplicates_skipped": dup_skipped, "errors": errors,
             "total_rows": len(records)}
+
+
+# ═══════════════════════════ candidate CSV/XLSX import (validate → confirm) ═══════════════════════════
+CANDIDATE_COLUMNS = ["name", "email", "phone", "campaign_id", "campaign_name", "test_date",
+                     "use_phone_as_password", "password"]
+
+
+def _parse_rows(filename: str, raw: bytes) -> List[Dict[str, str]]:
+    name = (filename or "").lower()
+    records: List[Dict[str, str]] = []
+    if name.endswith(".xlsx"):
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        ws = wb.active
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            return []
+        headers = [str(h or "").strip().lower() for h in rows[0]]
+        for r in rows[1:]:
+            if r is None or all(v in (None, "") for v in r):
+                continue
+            records.append({headers[i]: ("" if i >= len(r) or r[i] is None else str(r[i])) for i in range(len(headers))})
+    else:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig", errors="replace")))
+        for r in reader:
+            records.append({(k or "").strip().lower(): (v or "") for k, v in r.items()})
+    return records
+
+
+def _yesno(v) -> Optional[bool]:
+    s = str(v or "").strip().lower()
+    if s in ("yes", "y", "true", "1"):
+        return True
+    if s in ("no", "n", "false", "0"):
+        return False
+    return None
+
+
+async def _validate_candidate_rows(db, records):
+    """Returns (valid_rows, errors). Never writes. Masks passwords in previews."""
+    valid, errors, seen = [], [], set()
+    for i, row in enumerate(records):
+        rn = i + 2
+        name = (row.get("name") or "").strip()
+        email = C.norm_email(row.get("email") or "")
+        phone = (row.get("phone") or "").strip()
+        test_date = C.valid_date_str(row.get("test_date"))
+        upap = _yesno(row.get("use_phone_as_password"))
+        password = (row.get("password") or "").strip()
+        if not name:
+            errors.append({"row": rn, "error": "Missing candidate name"}); continue
+        if "@" not in email:
+            errors.append({"row": rn, "error": "Invalid email"}); continue
+        camp, cerr = await C.match_campaign(row.get("campaign_id"), row.get("campaign_name"))
+        if cerr:
+            errors.append({"row": rn, "error": cerr}); continue
+        cid = C.sid(camp["_id"])
+        if not test_date:
+            errors.append({"row": rn, "error": "Invalid or missing test_date (YYYY-MM-DD)"}); continue
+        raw_upap = str(row.get("use_phone_as_password") or "").strip()
+        if raw_upap and upap is None:
+            errors.append({"row": rn, "error": "use_phone_as_password must be YES or NO"}); continue
+        if upap is True and not phone:
+            errors.append({"row": rn, "error": "Phone is required when use_phone_as_password is YES"}); continue
+        if upap is False and not password:
+            errors.append({"row": rn, "error": "Password required because use_phone_as_password is NO"}); continue
+        if (cid, email) in seen:
+            errors.append({"row": rn, "error": "Duplicate candidate in this file for the same campaign"}); continue
+        if await db.at_candidates.find_one({"campaign_id": cid, "email": email}):
+            errors.append({"row": rn, "error": "Duplicate campaign assignment (already exists)"}); continue
+        seen.add((cid, email))
+        valid.append({"row": rn, "name": name, "email": email, "phone": phone,
+                      "campaign_id": cid, "campaign_name": camp.get("name"), "test_date": test_date,
+                      "use_phone_as_password": upap, "_password": password,
+                      "password_masked": ("•" * 8 if password else "")})
+    return valid, errors
+
+
+@admin_router.post("/candidates/import/validate")
+async def import_validate(request: Request):
+    await C.require_admin(request)
+    db = C.get_db()
+    payload = await request.json()
+    try:
+        raw = base64.b64decode((payload.get("content_b64") or "").split(",", 1)[-1])
+    except Exception:
+        raise HTTPException(400, "Could not decode the uploaded file")
+    try:
+        records = _parse_rows(payload.get("filename", "c.csv"), raw)
+    except Exception as e:
+        raise HTTPException(400, f"Could not parse file: {e}")
+    if not records:
+        raise HTTPException(400, "The file has no data rows")
+    valid, errors = await _validate_candidate_rows(db, records)
+    preview = [{k: v for k, v in r.items() if k != "_password"} for r in valid]
+    return {"valid_count": len(valid), "error_count": len(errors), "total_rows": len(records),
+            "valid": preview, "errors": errors}
+
+
+@admin_router.post("/candidates/import/confirm")
+async def import_confirm(request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    payload = await request.json()
+    try:
+        raw = base64.b64decode((payload.get("content_b64") or "").split(",", 1)[-1])
+    except Exception:
+        raise HTTPException(400, "Could not decode the uploaded file")
+    records = _parse_rows(payload.get("filename", "c.csv"), raw)
+    valid, errors = await _validate_candidate_rows(db, records)
+    created = 0
+    for r in valid:
+        body = CandidateIn(name=r["name"], email=r["email"], phone=r["phone"], test_date=r["test_date"],
+                           use_phone_as_password=r["use_phone_as_password"],
+                           password=r["_password"] or None)
+        try:
+            camp = await db.at_campaigns.find_one({"_id": C.oid(r["campaign_id"])})
+            await _create_candidate(db, r["campaign_id"], body, camp.get("login_method", "password"), admin)
+            created += 1
+        except HTTPException as e:
+            errors.append({"row": r["row"], "error": e.detail})
+    await C.audit("candidate.import_confirm", admin, created=created)
+    return {"created": created, "errors": errors}
+
+
+@admin_router.post("/candidates/bulk-update")
+async def bulk_update_candidates(request: Request):
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    payload = await request.json()
+    ids = [C.oid(x) for x in payload.get("candidate_ids", [])]
+    action = payload.get("action")
+    updated = 0
+    if action == "set_test_date":
+        d = C.valid_date_str(payload.get("test_date"))
+        if not d:
+            raise HTTPException(400, "Valid test_date required")
+        updated = (await db.at_candidates.update_many({"_id": {"$in": ids}}, {"$set": {"test_date": d}})).modified_count
+    elif action == "archive":
+        updated = (await db.at_candidates.update_many({"_id": {"$in": ids}}, {"$set": {"archived": True, "archived_at": C.now_utc()}})).modified_count
+    elif action == "unarchive":
+        updated = (await db.at_candidates.update_many({"_id": {"$in": ids}}, {"$set": {"archived": False}})).modified_count
+    else:
+        raise HTTPException(400, "Unsupported bulk action")
+    await C.audit("candidate.bulk_update", admin, action=action, count=updated)
+    return {"ok": True, "updated": updated}
+
+
+# ═══════════════════════════ sample templates ═══════════════════════════
+def _xlsx_response(headers, rows, filename):
+    from openpyxl import Workbook
+    wb = Workbook(); ws = wb.active; ws.append(headers)
+    for r in rows:
+        ws.append([_san(x) for x in r])
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return Response(content=buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+_CAND_SAMPLE = [
+    ["Arun Kumar", "arun@example.com", "9876543210", "", "Software Developer Assessment", "2026-12-10", "YES", ""],
+    ["Priya S", "priya@example.com", "9876543211", "", "Support Executive Assessment", "2026-12-10", "NO", "ExampleTemporaryPassword123!"],
+]
+_Q_SAMPLE = [
+    ["MCQ", "Aptitude", "Which option is correct?", "Option A", "Option B", "Option C", "Option D", "2", "", "image-1.jpg"],
+    ["NON_MCQ", "Technical", "Type the required answer", "", "", "", "", "", "Python", "image-2.jpg"],
+]
+_Q_HEADERS = ["type", "category", "question", "option1", "option2", "option3", "option4", "correct_option", "correct_answer", "image_filename"]
+
+
+@admin_router.get("/candidates/sample.csv")
+async def cand_sample_csv(request: Request):
+    await C.require_admin(request)
+    return _csv_response(CANDIDATE_COLUMNS, _CAND_SAMPLE, "candidate_import_sample.csv")
+
+
+@admin_router.get("/candidates/sample.xlsx")
+async def cand_sample_xlsx(request: Request):
+    await C.require_admin(request)
+    return _xlsx_response(CANDIDATE_COLUMNS, _CAND_SAMPLE, "candidate_import_sample.xlsx")
+
+
+@admin_router.get("/questions/sample.csv")
+async def q_sample_csv(request: Request):
+    await C.require_admin(request)
+    return _csv_response(_Q_HEADERS, _Q_SAMPLE, "question_import_sample.csv")
+
+
+@admin_router.get("/questions/sample.xlsx")
+async def q_sample_xlsx(request: Request):
+    await C.require_admin(request)
+    return _xlsx_response(_Q_HEADERS, _Q_SAMPLE, "question_import_sample.xlsx")

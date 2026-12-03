@@ -34,6 +34,22 @@ async def serve_image(image_id: str, request: Request):
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
+@candidate_router.get("/assets/rounds/{slug}/images/{filename}")
+async def serve_image_by_name(slug: str, filename: str, request: Request):
+    """Stable, human-readable image URL resolved via round slug + filename
+    (path-traversal safe — no filesystem access, pure DB lookup)."""
+    if not C.ASSESSMENTS_ENABLED:
+        raise HTTPException(404, "Not found")
+    from fastapi.responses import Response
+    db = C.get_db()
+    doc = await db.at_images.find_one({"round_slug": slug, "filename": filename})
+    if not doc:
+        raise HTTPException(404, "Image not found")
+    return Response(content=bytes(doc["data"]),
+                    media_type=doc.get("content_type", "image/png"),
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
 # ═══════════════════════════ models ═══════════════════════════
 class LoginIn(BaseModel):
     campaign_id: str
@@ -147,37 +163,62 @@ async def candidate_login(body: LoginIn, request: Request):
     await C.check_rate_limit(f"login_ip:{ip}", limit=30, window_sec=300)
 
     cand = await db.at_candidates.find_one({"campaign_id": body.campaign_id, "email": email})
-    method = c.get("login_method", "password")
+    method = C.effective_login_method(cand, c) if cand else c.get("login_method", "password")
     GENERIC = "Invalid credentials. Please check your details and try again."
+    efp = C.email_fingerprint(email)
 
-    if not cand:
-        raise HTTPException(401, GENERIC)
+    async def _fail(reason, code=401, msg=GENERIC):
+        await C.log_security("login_failed", campaign_id=body.campaign_id,
+                             candidate_id=C.sid(cand["_id"]) if cand else None,
+                             email_hash=efp, ip=ip, outcome=reason)
+        raise HTTPException(code, msg)
+
+    if not cand or cand.get("archived"):
+        await _fail("no_candidate")
 
     if method == "phone":
-        if C.norm_phone(body.phone) != C.norm_phone(cand.get("phone")):
-            raise HTTPException(401, GENERIC)
+        if C.norm_phone(body.phone or body.password) != C.norm_phone(cand.get("phone")):
+            await _fail("bad_phone")
     elif method == "password":
         if not body.password or not C.verify_password(body.password, cand.get("password_hash", "")):
-            raise HTTPException(401, GENERIC)
+            await _fail("bad_password")
     elif method == "otp":
         rec = await db.at_otps.find_one({"campaign_id": body.campaign_id, "email": email})
         if not rec or not body.otp:
-            raise HTTPException(401, GENERIC)
+            await _fail("no_otp")
         if rec.get("attempts", 0) >= 5:
-            raise HTTPException(429, "Too many incorrect codes. Please request a new one.")
+            await _fail("otp_locked", 429, "Too many incorrect codes. Please request a new one.")
         if C.now_utc().timestamp() > rec.get("expires_at", 0):
-            raise HTTPException(401, "The code has expired. Please request a new one.")
+            await _fail("otp_expired", 401, "The code has expired. Please request a new one.")
         if str(body.otp).strip() != rec.get("code"):
             await db.at_otps.update_one({"_id": rec["_id"]}, {"$inc": {"attempts": 1}})
-            raise HTTPException(401, GENERIC)
+            await _fail("bad_otp")
         await db.at_otps.delete_one({"_id": rec["_id"]})   # single-use (replay prevention)
     else:
         raise HTTPException(400, "Unsupported login method")
 
+    await C.log_security("login_ok", campaign_id=body.campaign_id, candidate_id=C.sid(cand["_id"]),
+                         email_hash=efp, ip=ip, outcome="ok")
     token = C.issue_candidate_token(C.sid(cand["_id"]), body.campaign_id)
     return {"token": token, "candidate": {"id": C.sid(cand["_id"]), "name": cand.get("name"),
                                           "email": cand.get("email")},
             "campaign": {"id": body.campaign_id, "name": c.get("name")}}
+
+
+@candidate_router.post("/public/login-method")
+async def login_method(body: OtpRequestIn, request: Request):
+    """Returns the effective login method for a candidate so the UI shows the
+    correct input. Falls back to the campaign default when the email is unknown
+    (prevents account enumeration)."""
+    if not C.ASSESSMENTS_ENABLED:
+        raise HTTPException(404, "Not found")
+    db = C.get_db()
+    c = await db.at_campaigns.find_one({"_id": C.oid(body.campaign_id)})
+    if not c:
+        raise HTTPException(404, "Assessment not found")
+    cand = await db.at_candidates.find_one({"campaign_id": body.campaign_id, "email": C.norm_email(body.email)})
+    method = C.effective_login_method(cand, c) if cand else c.get("login_method", "password")
+    return {"method": method}
 
 
 # ═══════════════════════════ authenticated candidate ═══════════════════════════

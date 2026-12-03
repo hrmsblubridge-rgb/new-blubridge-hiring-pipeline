@@ -536,6 +536,10 @@ async def ensure_assess_indexes():
         await _db.at_authorizations.create_index(
             [("campaign_id", 1), ("candidate_id", 1), ("type", 1), ("consumed", 1)])
         await _db.at_review_queue.create_index([("campaign_id", 1), ("resolved", 1), ("created_at", -1)])
+        await _db.at_images.create_index([("round_id", 1), ("filename", 1)])
+        await _db.at_images.create_index([("round_slug", 1), ("filename", 1)])
+        await _db.at_security_log.create_index([("campaign_id", 1), ("ts", -1)])
+        await _db.at_candidates.create_index([("campaign_id", 1), ("archived", 1)])
         await _db.at_incidents.create_index([("campaign_id", 1), ("candidate_id", 1)])
         await _db.at_form_responses.create_index([("campaign_id", 1), ("candidate_id", 1)], unique=True)
         await _db.at_rate_limits.create_index([("ts", 1)])
@@ -655,3 +659,67 @@ async def audit(action: str, admin: str, **extra):
         })
     except Exception:
         pass
+
+
+def effective_login_method(cand: Dict[str, Any], campaign: Dict[str, Any]) -> str:
+    """Per-candidate YES/NO override wins over the campaign default.
+    True -> 'phone' (registered phone as password); False -> 'password'
+    (separate test password); None -> campaign default (incl. 'otp')."""
+    ov = cand.get("use_phone_as_password")
+    if ov is True:
+        return "phone"
+    if ov is False:
+        return "password"
+    return campaign.get("login_method", "password")
+
+
+async def match_campaign(campaign_id: Optional[str], campaign_name: Optional[str]):
+    """Resolve a campaign from an id and/or a name (case-insensitive, trimmed).
+    Returns (campaign_doc, error_str). Never creates a campaign."""
+    cid = (campaign_id or "").strip()
+    cname = (campaign_name or "").strip()
+    by_id = None
+    if cid:
+        try:
+            by_id = await _db.at_campaigns.find_one({"_id": oid(cid)})
+        except Exception:
+            by_id = None
+        if not by_id:
+            return None, f"Campaign ID '{cid}' not found"
+    if cname:
+        matches = await _db.at_campaigns.find(
+            {"name": {"$regex": f"^{re.escape(cname)}$", "$options": "i"}}).to_list(10)
+        if by_id:
+            if not any(sid(m["_id"]) == sid(by_id["_id"]) for m in matches) and matches:
+                return None, "Campaign ID and name do not match"
+            return by_id, None
+        if len(matches) == 0:
+            return None, f"Campaign name '{cname}' not found"
+        if len(matches) > 1:
+            return None, f"Campaign name '{cname}' is ambiguous — provide the campaign ID"
+        return matches[0], None
+    if by_id:
+        return by_id, None
+    return None, "A campaign ID or campaign name is required"
+
+
+async def log_security(kind: str, *, campaign_id=None, candidate_id=None, email_hash=None,
+                       ip=None, outcome="", meta=None):
+    """Security audit for auth attempts — NEVER stores passwords/phones/OTPs/tokens."""
+    try:
+        await _db.at_security_log.insert_one({
+            "kind": kind, "campaign_id": campaign_id, "candidate_id": candidate_id,
+            "email_hash": email_hash, "ip": ip, "outcome": outcome, "meta": meta or {},
+            "ts": now_utc(),
+        })
+    except Exception:
+        pass
+
+
+def email_fingerprint(email: str) -> str:
+    return hashlib.sha256((email or "").encode()).hexdigest()[:16]
+
+
+def slugify(s: str) -> str:
+    out = re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
+    return out or "round"

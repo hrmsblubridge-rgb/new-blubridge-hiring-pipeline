@@ -105,7 +105,16 @@ function LoginScreen({ campaign, campaignId, onLogin }) {
     const [secret, setSecret] = useState('');
     const [otpSent, setOtpSent] = useState(false);
     const [busy, setBusy] = useState(false);
-    const method = campaign?.login_method || 'password';
+    const [method, setMethod] = useState(campaign?.login_method || 'password');
+
+    // resolve the candidate-specific effective login method (YES/NO override)
+    const resolveMethod = async () => {
+        if (!email || !email.includes('@')) return;
+        try {
+            const r = await axios.post(`${API}/api/assess/public/login-method`, { campaign_id: campaignId, email });
+            setMethod(r.data.method);
+        } catch { /* keep campaign default */ }
+    };
 
     const requestOtp = async () => {
         if (!email) { toast.error('Enter your email'); return; }
@@ -138,7 +147,7 @@ function LoginScreen({ campaign, campaignId, onLogin }) {
                 <h1 className="text-xl font-bold text-slate-800">{campaign?.name}</h1>
                 <p className="text-sm text-slate-500 mt-1 mb-6">Sign in to begin your assessment.</p>
                 <label className="block mb-4"><span className="text-xs font-medium text-slate-500 mb-1 block">Email</span>
-                    <input className="finp" data-testid="login-email" value={email} onChange={e => setEmail(e.target.value)} /></label>
+                    <input className="finp" data-testid="login-email" value={email} onChange={e => setEmail(e.target.value)} onBlur={resolveMethod} /></label>
                 {method === 'otp' ? (
                     <>
                         {!otpSent ? <button onClick={requestOtp} disabled={busy} className="fbtn" data-testid="request-otp">{busy ? 'Sending…' : 'Send Code'}</button> : (

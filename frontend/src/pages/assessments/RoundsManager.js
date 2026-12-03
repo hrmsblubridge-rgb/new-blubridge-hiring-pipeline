@@ -230,6 +230,32 @@ function QModal({ q, onSave, onClose }) {
     );
 }
 
+function RoundImages({ rid }) {
+    const [imgs, setImgs] = useState([]);
+    const load = useCallback(() => { ax.get(`/rounds/${rid}/images`).then(r => setImgs(r.data.images || [])).catch(() => {}); }, [rid]);
+    useEffect(() => { load(); }, [load]);
+    const upload = (e) => {
+        const files = Array.from(e.target.files || []);
+        files.forEach(file => {
+            const reader = new FileReader();
+            reader.onload = async () => {
+                try { await ax.post('/questions/upload-image-file', { round_id: rid, filename: file.name, data_url: reader.result }); load(); }
+                catch (er) { toast.error(`${file.name}: ${er.response?.data?.detail || 'failed'}`); }
+            };
+            reader.readAsDataURL(file);
+        });
+    };
+    return (<div className="bg-zinc-900 border border-zinc-800 rounded-lg p-3" data-testid="round-image-library">
+        <div className="flex items-center justify-between mb-2"><span className="text-xs font-medium text-zinc-300">Round Image Library ({imgs.length})</span>
+            <label className="text-xs px-3 py-1.5 bg-indigo-700 hover:bg-indigo-600 rounded cursor-pointer" data-testid="bulk-image-upload">Upload Images<input type="file" accept="image/*" multiple className="hidden" onChange={upload} /></label></div>
+        <p className="text-[11px] text-zinc-500 mb-2">Reference these by their exact filename in the <code>image_filename</code> column. Duplicate filenames are rejected.</p>
+        <div className="flex flex-wrap gap-2">{imgs.map(im => (<div key={im.id} className="text-center" data-testid={`lib-img-${im.filename}`}>
+            <img src={imgSrc(im.url)} alt={im.filename} className="h-14 w-14 object-cover rounded border border-zinc-700" />
+            <div className="text-[10px] text-zinc-400 mt-0.5 max-w-[56px] truncate">{im.filename}</div></div>))}
+            {imgs.length === 0 && <span className="text-xs text-zinc-600">No images uploaded yet.</span>}</div>
+    </div>);
+}
+
 function BulkQ({ rid, onClose }) {
     const [mode, setMode] = useState('file');
     const [text, setText] = useState('');
@@ -258,7 +284,12 @@ function BulkQ({ rid, onClose }) {
                 <button onClick={() => setMode('json')} data-testid="bulk-mode-json" className={`px-3 py-1.5 rounded text-xs ${mode === 'json' ? 'bg-indigo-700 text-white' : 'text-zinc-400'}`}>JSON</button>
             </div>
             {mode === 'file' ? (<div>
-                <p className="text-xs text-zinc-500 mb-2">Columns: <code>text, type, category, option1..option6, correct_option</code> (1-based for MCQ), <code>correct_answer</code> (non-MCQ). Each row is validated; duplicates (within file and against the round) are reported and skipped.</p>
+                <div className="flex gap-2 mb-3 flex-wrap">
+                    <button onClick={() => window.open(`${API}/api/assess/admin/questions/sample.csv`, '_blank')} className="text-xs px-3 py-2 bg-zinc-800 rounded" data-testid="dl-q-sample-csv">Download Sample CSV</button>
+                    <button onClick={() => window.open(`${API}/api/assess/admin/questions/sample.xlsx`, '_blank')} className="text-xs px-3 py-2 bg-zinc-800 rounded" data-testid="dl-q-sample-xlsx">Download Sample Excel</button>
+                </div>
+                <RoundImages rid={rid} />
+                <p className="text-xs text-zinc-500 mb-2 mt-3">Columns: <code>type, category, question, option1..option6, correct_option</code> (1-based for MCQ), <code>correct_answer</code> (non-MCQ), <code>image_filename</code> (must match an uploaded image above). Rows are validated; duplicates and missing images are reported and skipped (only the affected row).</p>
                 <input type="file" accept=".csv,.xlsx" onChange={runFile} data-testid="bulk-q-file" className="text-xs text-zinc-400" />
                 {result && <div className="mt-4 text-sm" data-testid="bulk-q-result">
                     <div className="text-emerald-400">Created: {result.created} · Duplicates skipped: {result.duplicates_skipped} · of {result.total_rows} rows</div>
