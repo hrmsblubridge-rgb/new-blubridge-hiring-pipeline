@@ -4,6 +4,7 @@ Admin shortlist/reject decision override + history + audit, final-decision
 next-round eligibility, zero-score threshold, and auth guards. Synthetic only."""
 import os, time, datetime, csv, io, sys, requests, jwt
 from pymongo import MongoClient
+from bson import ObjectId
 
 B = "http://localhost:8001"
 db = MongoClient(os.environ["MONGO_URL"])[os.environ["DB_NAME"]]
@@ -23,6 +24,7 @@ TODAY = datetime.datetime.now(IST).strftime("%Y-%m-%d")
 PASS, FAIL = [], []
 def ck(n, c, det=""): (PASS if c else FAIL).append(n); print(("PASS " if c else "FAIL ") + n + ("" if c else f" :: {det}"))
 st = int(time.time())
+def PH(n): return f"9{str(st)[-8:]}{n}"
 
 # assert dev DB
 ck("connected to development DB", os.environ["DB_NAME"] == "hiring_ai_testing", os.environ["DB_NAME"])
@@ -41,10 +43,10 @@ cid = a("post", "/campaigns", json={"name": f"CB_Camp_{st}", "login_method": "pa
 a("post", f"/campaigns/{cid}/status", json={"status": "published"})
 
 # ── Section 4: Add-candidate stores the correct campaign id ──
-ca = a("post", f"/campaigns/{cid}/candidates", json={"name": "Alpha", "email": f"alpha{st}@t.dev", "phone": "9000000001", "test_date": TODAY})
+ca = a("post", f"/campaigns/{cid}/candidates", json={"name": "Alpha", "email": f"alpha{st}@t.dev", "phone": PH(1), "test_date": TODAY})
 ck("add candidate returns selected campaign_id", ca.status_code == 200 and ca.json()["campaign_id"] == cid, ca.text)
 idA, pwA = ca.json()["id"], ca.json()["temp_password"]
-cb = a("post", f"/campaigns/{cid}/candidates", json={"name": "Bravo", "email": f"bravo{st}@t.dev", "phone": "9000000002", "test_date": TODAY})
+cb = a("post", f"/campaigns/{cid}/candidates", json={"name": "Bravo", "email": f"bravo{st}@t.dev", "phone": PH(2), "test_date": TODAY})
 idB, pwB = cb.json()["id"], cb.json()["temp_password"]
 
 def run_r1(email, pw, correct):
@@ -53,7 +55,7 @@ def run_r1(email, pw, correct):
     q = s1["questions"][0]
     cq("post", f"/candidate/attempts/{s1['id']}/answer", t, json={"q_id": q["q_id"], "selected_option_id": "a" if correct else "b"})
     res = cq("post", f"/candidate/attempts/{s1['id']}/submit", t).json()
-    return t, res
+    return t, db.at_attempts.find_one({"_id": ObjectId(res["attempt_id"])})
 
 # Alpha answers correct -> automatic shortlisted
 tA, resA = run_r1(f"alpha{st}@t.dev", pwA, True)
@@ -86,7 +88,7 @@ ck("Bravo automatic score unchanged after override", db.at_attempts.find_one({"p
 ck("Bravo now eligible for R2 after manual shortlist", cq("post", f"/candidate/rounds/{r2}/start", tB).status_code == 200)
 
 # ── Section 9+10: shortlist->reject blocks next round (fresh candidate, not yet in R2) ──
-cc = a("post", f"/campaigns/{cid}/candidates", json={"name": "Charlie", "email": f"charlie{st}@t.dev", "phone": "9000000003", "test_date": TODAY})
+cc = a("post", f"/campaigns/{cid}/candidates", json={"name": "Charlie", "email": f"charlie{st}@t.dev", "phone": PH(3), "test_date": TODAY})
 idC, pwC = cc.json()["id"], cc.json()["temp_password"]
 tC, resC = run_r1(f"charlie{st}@t.dev", pwC, True)
 pidC = str(db.at_participations.find_one({"campaign_id": cid, "candidate_id": idC})["_id"])
@@ -141,7 +143,8 @@ ck("export has Automatic/Final Decision columns", any("Automatic Result" in h fo
 # Bravo (now eligible) completes R2 with a wrong answer -> score 0, threshold 0 -> automatic shortlisted True
 s2b = cq("post", f"/candidate/rounds/{r2}/start", tB).json()
 cq("post", f"/candidate/attempts/{s2b['id']}/answer", tB, json={"q_id": s2b["questions"][0]["q_id"], "text": "wrong"})
-res2b = cq("post", f"/candidate/attempts/{s2b['id']}/submit", tB).json()
+res2b_j = cq("post", f"/candidate/attempts/{s2b['id']}/submit", tB).json()
+res2b = db.at_attempts.find_one({"_id": ObjectId(res2b_j["attempt_id"])})
 ck("zero-score with threshold 0 is legitimately shortlisted (0 >= 0)", res2b["score"] == 0 and res2b["shortlisted"] is True, str(res2b))
 # contrast: r1 threshold 1 -> zero score NOT shortlisted
 ck("zero-score with threshold 1 is NOT shortlisted (0 < 1)", resB["shortlisted"] is False)

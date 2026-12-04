@@ -2,6 +2,7 @@
 plus full candidate flow on the new model. Dev DB only; cleans up its fixtures."""
 import os, time, requests, jwt, datetime, sys
 from pymongo import MongoClient
+from bson import ObjectId
 
 B = "http://localhost:8001"
 db = MongoClient(os.environ["MONGO_URL"])[os.environ["DB_NAME"]]
@@ -89,9 +90,10 @@ ck("allocated 3 by round bank + quota", len(st["questions"]) == 3, str(len(st["q
 for q in st["questions"]:
     cq("post", f"/candidate/attempts/{st['id']}/answer", tok, json={"q_id": q["q_id"], "selected_option_id": "a" if q["category"] == "Apt" else "b"})
 res = cq("post", f"/candidate/attempts/{st['id']}/submit", tok).json()
-ck("scored 3/3 shortlisted", res["score"] == 3 and res["shortlisted"], str(res))
-rr = cq("get", "/candidate/rounds", tok).json()["rounds"]
-ck("round2 available after shortlist", next(x for x in rr if x["id"] == r2)["state"] == "available")
+att = db.at_attempts.find_one({"_id": ObjectId(st["id"])})
+ck("scored 3/3 shortlisted", att["score"] == 3 and att["shortlisted"], str(att.get("score")))
+rr = cq("get", "/candidate/state", tok).json()
+ck("round2 is the next eligible round after shortlist", rr["stage"] == "round" and rr["round"]["id"] == r2 and rr["is_next"] is True, str(rr.get("stage")))
 
 # cleanup
 for cc in created_campaigns: db.at_campaigns.delete_many({"_id": __import__("bson").ObjectId(cc)})

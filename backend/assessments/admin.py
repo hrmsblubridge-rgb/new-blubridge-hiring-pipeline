@@ -689,16 +689,25 @@ def _candidate_out(c: Dict[str, Any], plain_password: Optional[str] = None) -> D
     return out
 
 
-async def _create_candidate(db, campaign_id: str, body: CandidateIn, login_method: str, admin: str):
+async def _create_candidate(db, campaign_id: str, body: CandidateIn, login_method: str, admin: str,
+                            allow_identity_reuse: bool = False):
     email = C.norm_email(body.email)
     phone = C.norm_phone(body.phone)
     if not email:
         raise HTTPException(400, "Email is required")
     if "@" not in email:
         raise HTTPException(400, f"Invalid email: {body.email}")
-    existing = await db.at_candidates.find_one({"campaign_id": campaign_id, "email": email})
-    if existing:
-        raise HTTPException(409, f"Candidate with email {email} already assigned to this campaign")
+    # global duplicate-identity rule: a new candidate is rejected if the
+    # normalized email OR phone already belongs to any existing candidate.
+    # The dedicated "Allow Another Test → different campaign" flow reuses the
+    # canonical identity and is the only exempt path.
+    if not allow_identity_reuse:
+        conflicts = await C.identity_conflicts(email, phone)
+        if conflicts:
+            raise HTTPException(409, detail={
+                "error": "duplicate_identity",
+                "message": "A candidate with this email or phone already exists. To let an existing candidate take another campaign, use 'Allow Another Test'.",
+                "conflicts": conflicts})
     doc = {
         "campaign_id": campaign_id, "name": body.name, "email": email, "phone": phone,
         "job_role": body.job_role, "applicant_ref": body.applicant_ref,
@@ -1099,15 +1108,33 @@ async def create_authorization(body: AuthorizationIn, request: Request):
         return {"id": C.sid(res.inserted_id), "type": body.type, "new_attempt_number": doc["new_attempt_number"]}
 
     # participation-level authorization (repeat_same_campaign / different_campaign)
-    # For a different campaign, body.campaign_id is the TARGET campaign; the
-    # authorization must be stored against the candidate's record IN that campaign
-    # (assignment there is required first — it never auto-grants a test).
+    # For a different campaign, body.campaign_id is the TARGET campaign. We reuse
+    # the candidate's CANONICAL identity: if no record exists in the target
+    # campaign yet, create one from the source identity (exempt from the global
+    # duplicate rule — this is the sanctioned multi-campaign path, not a new
+    # identity). The candidate's test date for that campaign is set here.
     if body.type == "different_campaign":
+        if body.campaign_id == cand.get("campaign_id"):
+            raise HTTPException(400, "Choose a different campaign from the candidate's current one")
         tgt = await db.at_candidates.find_one(
             {"campaign_id": body.campaign_id, "email": C.norm_email(cand.get("email", ""))})
         if not tgt:
-            raise HTTPException(400, "Candidate is not assigned to that campaign yet — add them to it first. Assignment alone does not grant a test.")
-        target_candidate_id = C.sid(tgt["_id"])
+            new_doc = {
+                "campaign_id": body.campaign_id, "name": cand.get("name"),
+                "email": C.norm_email(cand.get("email", "")), "phone": C.norm_phone(cand.get("phone", "")),
+                "job_role": cand.get("job_role", ""), "applicant_ref": cand.get("applicant_ref"),
+                "test_date": test_date or cand.get("test_date"),
+                "use_phone_as_password": cand.get("use_phone_as_password"),
+                "password_hash": cand.get("password_hash"),
+                "archived": False, "created_at": C.now_utc(), "created_by": admin,
+                "canonical_of": C.sid(cand["_id"]),
+            }
+            ins = await db.at_candidates.insert_one(new_doc)
+            target_candidate_id = C.sid(ins.inserted_id)
+        else:
+            target_candidate_id = C.sid(tgt["_id"])
+            if test_date:
+                await db.at_candidates.update_one({"_id": tgt["_id"]}, {"$set": {"test_date": test_date}})
     else:
         target_candidate_id = body.candidate_id
     if await db.at_participations.find_one({"campaign_id": body.campaign_id, "candidate_id": target_candidate_id,
@@ -1694,6 +1721,13 @@ async def create_decision(body: DecisionIn, request: Request):
     automatic = C.automatic_decision((latest_attempt or {}).get("shortlisted"))
     prev = await C.latest_decision(body.participation_id, body.round_id)
     previous_effective = prev.get("decision") if prev else automatic
+    # idempotency: ignore an identical decision re-submitted within 10s (double-click)
+    if prev and prev.get("decision") == body.decision and (prev.get("reason") or "") == body.reason.strip():
+        age = (C.now_utc() - C.parse_dt(prev.get("created_at"))).total_seconds() if prev.get("created_at") else 999
+        if age < 10:
+            return {"id": C.sid(prev["_id"]), "decision": body.decision, "automatic_result": automatic,
+                    "previous_effective": prev.get("previous_effective"), "progression_conflict": False,
+                    "idempotent": True}
     doc = {
         "campaign_id": body.campaign_id, "candidate_id": body.candidate_id,
         "participation_id": body.participation_id, "round_id": body.round_id,
@@ -2035,42 +2069,84 @@ def _yesno(v) -> Optional[bool]:
 
 
 async def _validate_candidate_rows(db, records):
-    """Returns (valid_rows, errors). Never writes. Masks passwords in previews."""
-    valid, errors, seen = [], [], set()
+    """Returns (valid_rows, errors). Never writes. Masks passwords in previews.
+    Rejects duplicates by normalized email OR phone — both against other rows in
+    the same file (both conflicting rows flagged) and against every existing
+    assessment candidate (global, incl. archived)."""
+    # pass 1: parse + basic validation
+    parsed = []
     for i, row in enumerate(records):
         rn = i + 2
+        p = {"row": rn, "error": None}
         name = (row.get("name") or "").strip()
         email = C.norm_email(row.get("email") or "")
-        phone = (row.get("phone") or "").strip()
+        phone = C.norm_phone(row.get("phone") or "")
         test_date = C.valid_date_str(row.get("test_date"))
         upap = _yesno(row.get("use_phone_as_password"))
         password = (row.get("password") or "").strip()
-        if not name:
-            errors.append({"row": rn, "error": "Missing candidate name"}); continue
-        if "@" not in email:
-            errors.append({"row": rn, "error": "Invalid email"}); continue
-        camp, cerr = await C.match_campaign(row.get("campaign_id"), row.get("campaign_name"))
-        if cerr:
-            errors.append({"row": rn, "error": cerr}); continue
-        cid = C.sid(camp["_id"])
-        if not test_date:
-            errors.append({"row": rn, "error": "Invalid or missing test_date (YYYY-MM-DD)"}); continue
         raw_upap = str(row.get("use_phone_as_password") or "").strip()
-        if raw_upap and upap is None:
-            errors.append({"row": rn, "error": "use_phone_as_password must be YES or NO"}); continue
-        if upap is True and not phone:
-            errors.append({"row": rn, "error": "Phone is required when use_phone_as_password is YES"}); continue
-        if upap is False and not password:
-            errors.append({"row": rn, "error": "Password required because use_phone_as_password is NO"}); continue
-        if (cid, email) in seen:
-            errors.append({"row": rn, "error": "Duplicate candidate in this file for the same campaign"}); continue
-        if await db.at_candidates.find_one({"campaign_id": cid, "email": email}):
-            errors.append({"row": rn, "error": "Duplicate campaign assignment (already exists)"}); continue
-        seen.add((cid, email))
-        valid.append({"row": rn, "name": name, "email": email, "phone": phone,
-                      "campaign_id": cid, "campaign_name": camp.get("name"), "test_date": test_date,
-                      "use_phone_as_password": upap, "_password": password,
-                      "password_masked": ("•" * 8 if password else "")})
+        camp = cerr = None
+        if not name:
+            p["error"] = "Missing candidate name"
+        elif "@" not in email:
+            p["error"] = "Invalid email"
+        else:
+            camp, cerr = await C.match_campaign(row.get("campaign_id"), row.get("campaign_name"))
+            if cerr:
+                p["error"] = cerr
+            elif not test_date:
+                p["error"] = "Invalid or missing test_date (YYYY-MM-DD)"
+            elif raw_upap and upap is None:
+                p["error"] = "use_phone_as_password must be YES or NO"
+            elif upap is True and not phone:
+                p["error"] = "Phone is required when use_phone_as_password is YES"
+            elif upap is False and not password:
+                p["error"] = "Password required because use_phone_as_password is NO"
+        p.update({"name": name, "email": email, "phone": phone, "test_date": test_date,
+                  "use_phone_as_password": upap, "password": password,
+                  "campaign": camp})
+        parsed.append(p)
+
+    # pass 2: within-file duplicate groups (normalized email / phone), global across the file
+    email_rows, phone_rows = {}, {}
+    for p in parsed:
+        if p["error"]:
+            continue
+        if p["email"]:
+            email_rows.setdefault(p["email"], []).append(p["row"])
+        if p["phone"]:
+            phone_rows.setdefault(p["phone"], []).append(p["row"])
+    dup_email_rows = {r for rows in email_rows.values() if len(rows) > 1 for r in rows}
+    dup_phone_rows = {r for rows in phone_rows.values() if len(rows) > 1 for r in rows}
+
+    valid, errors = [], []
+    for p in parsed:
+        rn = p["row"]
+        if p["error"]:
+            errors.append({"row": rn, "error": p["error"]})
+            continue
+        file_errs = []
+        if rn in dup_email_rows:
+            others = [r for r in email_rows[p["email"]] if r != rn]
+            file_errs.append(f"Duplicate email in file (also row{'s' if len(others) > 1 else ''} {', '.join(map(str, others))})")
+        if rn in dup_phone_rows:
+            others = [r for r in phone_rows[p["phone"]] if r != rn]
+            file_errs.append(f"Duplicate phone in file (also row{'s' if len(others) > 1 else ''} {', '.join(map(str, others))})")
+        # global DB conflict
+        conflicts = await C.identity_conflicts(p["email"], p["phone"])
+        for cf in conflicts:
+            c = cf["candidate"]
+            file_errs.append(f"{'/'.join(cf['fields'])} already exists: {c['name']} <{c['email']}> {c['phone']}")
+        if file_errs:
+            errors.append({"row": rn, "error": "; ".join(file_errs),
+                           "conflicts": conflicts})
+            continue
+        camp = p["campaign"]
+        valid.append({"row": rn, "name": p["name"], "email": p["email"], "phone": p["phone"],
+                      "campaign_id": C.sid(camp["_id"]), "campaign_name": camp.get("name"),
+                      "test_date": p["test_date"], "use_phone_as_password": p["use_phone_as_password"],
+                      "_password": p["password"],
+                      "password_masked": ("•" * 8 if p["password"] else "")})
     return valid, errors
 
 

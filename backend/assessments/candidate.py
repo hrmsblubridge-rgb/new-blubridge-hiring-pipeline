@@ -304,8 +304,21 @@ def _form_ok(form_fields: List[Dict[str, Any]], form_doc) -> bool:
     return bool(form_doc)
 
 
+def _public_round(r, idx):
+    return {
+        "id": C.sid(r["_id"]), "name": r.get("name"), "description": r.get("description", ""),
+        "instructions": r.get("instructions", ""), "order": idx + 1,
+        "duration_minutes": r.get("duration_minutes"), "max_questions": r.get("max_questions"),
+        "activity_enforcement": r.get("activity_enforcement", True),
+        "inactivity_threshold_seconds": r.get("inactivity_threshold_seconds", 5),
+    }
+
+
 @candidate_router.get("/candidate/rounds")
+@candidate_router.get("/candidate/state")
 async def candidate_rounds(request: Request):
+    """Strictly sequential candidate view: returns ONLY the current eligible
+    step — never the full round list, scores, decisions or future round details."""
     db, cand, camp = await _load_ctx(request)
     cid = C.sid(camp["_id"])
     candid = C.sid(cand["_id"])
@@ -314,75 +327,66 @@ async def candidate_rounds(request: Request):
     form_ok = _form_ok(form_fields, form)
     rounds = await _published_rounds(db, cid)
     part = await C.latest_participation(cid, candid)
-    # A pending participation-level authorization lets the candidate begin a
-    # brand-new participation (same or different campaign). When the current
-    # participation is finished (or none exists), present rounds fresh.
     pending_authz = await db.at_authorizations.find_one(
         {"campaign_id": cid, "candidate_id": candid,
          "type": {"$in": ["repeat_same_campaign", "different_campaign"]}, "consumed": False})
     fresh_participation = bool(pending_authz) and (not part or part.get("status") == "completed")
     if fresh_participation:
-        pid = None  # ignore the completed participation's attempts -> rounds reset
+        pid = None
         eff_date = pending_authz.get("test_date") or cand.get("test_date")
     else:
         pid = C.sid(part["_id"]) if part else None
         eff_date = (part or {}).get("test_date") or cand.get("test_date")
     today = C.ist_today_str()
-    date_ok = bool(eff_date) and today == eff_date
-    out = []
-    prev_ok = True  # first round gated only by form
-    for idx, r in enumerate(rounds):
-        rid = C.sid(r["_id"])
-        # scope attempts to the current participation; a fresh authorized
-        # participation shows no prior attempts (rounds reset to available)
-        if fresh_participation:
-            attempts = []
-        else:
-            q = {"campaign_id": cid, "round_id": rid, "candidate_id": candid}
-            if pid:
-                q["participation_id"] = pid
-            attempts = await db.at_attempts.find(q).sort("attempt_number", -1).to_list(100)
-        latest = await C.maybe_expire(attempts[0]) if attempts else None
-        retake = await db.at_retakes.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
-        shortlisted = None
-        active_attempt_id = None
-        eff_decision = None
-        if latest and latest.get("status") == "in_progress":
-            state = "in_progress"
-            active_attempt_id = C.sid(latest["_id"])
-        elif latest and latest.get("status") in C.TERMINAL:
-            eff_decision = await C.effective_decision(pid, rid, latest.get("shortlisted"))
-            shortlisted = (eff_decision == "shortlisted") if eff_decision else None
-            state = "retake_available" if retake else "completed"
-        elif idx > 0 and not prev_ok:
-            state = "locked"
-        elif not form_ok:
-            state = "needs_form"
-        elif not date_ok:
-            state = "scheduled"   # correct day has not arrived / has passed
-        else:
-            state = "available"
-        out.append({
-            "id": rid, "name": r.get("name"), "description": r.get("description", ""),
-            "instructions": r.get("instructions", ""), "order": idx + 1,
-            "duration_minutes": r.get("duration_minutes"),
-            "max_questions": r.get("max_questions"),
-            "activity_enforcement": r.get("activity_enforcement", True),
-            "inactivity_threshold_seconds": r.get("inactivity_threshold_seconds", 5),
-            "has_next_round": r.get("has_next_round", False) or (idx + 1 < len(rounds)),
-            "state": state, "shortlisted": shortlisted,
-            "active_attempt_id": active_attempt_id,
-            "shortlist_message": r.get("shortlist_message", ""),
-            "not_shortlisted_message": r.get("not_shortlisted_message", ""),
-            "score": latest.get("score") if latest else None,
-            "max_score": latest.get("max_score") if latest else None,
-        })
-        prev_ok = bool(latest and latest.get("status") in C.TERMINAL and eff_decision == "shortlisted")
     date_state = "none"
     if eff_date:
         date_state = "today" if today == eff_date else ("before" if today < eff_date else "after")
-    return {"rounds": out, "test_date": eff_date, "today_ist": today, "date_state": date_state,
-            "participation_number": (part or {}).get("participation_number")}
+
+    async def latest_for(rid):
+        if fresh_participation:
+            return None
+        q = {"campaign_id": cid, "round_id": rid, "candidate_id": candid}
+        if pid:
+            q["participation_id"] = pid
+        atts = await db.at_attempts.find(q).sort("attempt_number", -1).to_list(100)
+        return await C.maybe_expire(atts[0]) if atts else None
+
+    base = {"test_date": eff_date, "today_ist": today, "date_state": date_state,
+            "participation_number": (part or {}).get("participation_number"),
+            "round": None, "active_attempt_id": None, "is_retake": False, "is_next": False,
+            "form_required": False, "form_fields": [], "neutral_message": "", "continue_label": ""}
+
+    # 1) an attempt already in progress → resume only that one, under its timer
+    for idx, r in enumerate(rounds):
+        latest = await latest_for(C.sid(r["_id"]))
+        if latest and latest.get("status") == "in_progress":
+            return {**base, "stage": "round", "round": _public_round(r, idx),
+                    "active_attempt_id": C.sid(latest["_id"]), "is_next": idx > 0}
+
+    # 2) first actionable (fresh/next-not-started or an authorized retake)
+    for idx, r in enumerate(rounds):
+        rid = C.sid(r["_id"])
+        latest = await latest_for(rid)
+        retake = await db.at_retakes.find_one(
+            {"campaign_id": cid, "round_id": rid, "candidate_id": candid, "consumed": False})
+        terminal = bool(latest and latest.get("status") in C.TERMINAL)
+        if (latest is None) or (terminal and retake):
+            if idx == 0 and not form_ok:
+                return {**base, "stage": "needs_form", "round": _public_round(r, idx),
+                        "form_required": True, "form_fields": form_fields}
+            if date_state == "none":
+                return {**base, "stage": "no_date"}
+            if date_state in ("before", "after"):
+                return {**base, "stage": "scheduled", "round": _public_round(r, idx), "is_next": idx > 0}
+            return {**base, "stage": "round", "round": _public_round(r, idx),
+                    "is_retake": bool(retake), "is_next": idx > 0,
+                    "neutral_message": (NEUTRAL_NEXT if idx > 0 else "")}
+        # terminal, no retake → use effective decision to decide progression
+        eff = await C.effective_decision(pid, rid, latest.get("shortlisted"))
+        if eff != "shortlisted":
+            return {**base, "stage": "completed", "neutral_message": NEUTRAL_DONE}
+    # all rounds finished and progressed
+    return {**base, "stage": "completed", "neutral_message": NEUTRAL_DONE}
 
 
 def _attempt_state(a: Dict[str, Any]) -> Dict[str, Any]:
@@ -391,19 +395,19 @@ def _attempt_state(a: Dict[str, Any]) -> Dict[str, Any]:
     if deadline:
         remaining = max(0, int((deadline - C.now_utc()).total_seconds()))
     answers = a.get("answers", {}) or {}
+    status = a.get("status")
+    # candidate-facing status is neutral: never reveal the finalization cause
+    neutral_status = "in_progress" if status == "in_progress" else "submitted"
     return {
         "id": C.sid(a["_id"]),
         "round_id": a.get("round_id"),
-        "status": a.get("status"),
+        "status": neutral_status,
         "attempt_number": a.get("attempt_number"),
-        "remaining_seconds": remaining if a.get("status") == "in_progress" else 0,
+        "remaining_seconds": remaining if status == "in_progress" else 0,
         "duration_seconds": a.get("duration_seconds_allowed"),
         "activity_enforced": a.get("activity_enforced", False),
         "inactivity_threshold": a.get("inactivity_threshold", 5),
         "questions": [C.question_for_candidate(q, answers.get(q["q_id"])) for q in a.get("questions", [])],
-        "score": a.get("score"), "max_score": a.get("max_score"),
-        "shortlisted": a.get("shortlisted"),
-        "submission_reason": a.get("submission_reason"),
     }
 
 
@@ -749,17 +753,19 @@ async def submit_attempt(aid: str, request: Request):
     return {"ok": True, **(await _result(db, fa))}
 
 
+NEUTRAL_DONE = "Thank you for completing your assessment. Your responses have been submitted successfully."
+NEUTRAL_NEXT = "Your next assessment round is available."
+
+
 async def _result(db, a: Dict[str, Any]) -> Dict[str, Any]:
-    rnd = await db.at_rounds.find_one({"_id": C.oid(a["round_id"])})
-    shortlisted = a.get("shortlisted")
-    msg = ""
-    if rnd:
-        msg = rnd.get("shortlist_message") if shortlisted else rnd.get("not_shortlisted_message")
+    """Candidate-facing submission acknowledgement. Never exposes score,
+    percentage, correct answers, shortlist threshold or the shortlist/reject
+    decision — only a neutral acknowledgement."""
     return {
         "attempt_id": C.sid(a["_id"]),
-        "status": a.get("status"), "submission_reason": a.get("submission_reason"),
-        "score": a.get("score"), "max_score": a.get("max_score"), "percentage": a.get("percentage"),
-        "shortlisted": shortlisted, "message": msg,
+        "submitted": True,
+        "status": "submitted",
+        "message": NEUTRAL_DONE,
     }
 
 
@@ -776,18 +782,18 @@ async def round_result(rid: str, request: Request):
     a = await C.maybe_expire(a)
     await _sync_participation(db, cid, candid, a.get("participation_id"))
     res = await _result(db, a)
-    # next round availability
+    # next-round availability is decided server-side from the EFFECTIVE decision;
+    # the mere existence of a Continue action is allowed, but no score/decision is shown.
     rounds = await _published_rounds(db, cid)
     idx = next((i for i, r in enumerate(rounds) if C.sid(r["_id"]) == rid), None)
-    has_next = idx is not None and (idx + 1) < len(rounds)
-    res["has_next_round"] = bool(has_next and res.get("shortlisted"))
+    eff = await C.effective_decision(a.get("participation_id"), rid, a.get("shortlisted"))
+    has_next = (idx is not None and (idx + 1) < len(rounds) and eff == "shortlisted"
+                and a.get("status") in C.TERMINAL)
     rnd = await db.at_rounds.find_one({"_id": C.oid(rid)}) or {}
+    res["has_next_round"] = bool(has_next)
     res["continue_label"] = rnd.get("continue_label", "Continue to Next Round")
     res["final_label"] = rnd.get("final_label", "Finish")
-    if res["has_next_round"]:
+    if has_next:
+        res["message"] = NEUTRAL_NEXT
         res["next_round"] = {"id": C.sid(rounds[idx + 1]["_id"]), "name": rounds[idx + 1].get("name")}
-    else:
-        # passed the final round → show the completion/thank-you message
-        if res.get("shortlisted"):
-            res["message"] = rnd.get("thank_you_message") or res.get("message")
     return res

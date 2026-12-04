@@ -11,11 +11,10 @@ export default function CandidateTest() {
     const { campaignId } = useParams();
     const tokenKey = `assess_token_${campaignId}`;
     const [token, setToken] = useState(() => localStorage.getItem(tokenKey) || '');
-    const [phase, setPhase] = useState('loading');  // loading|closed|login|dashboard|form|instructions|test|result
+    const [phase, setPhase] = useState('loading');  // loading|closed|login|flow|form|instructions|test|result
     const [campaign, setCampaign] = useState(null);
     const [me, setMe] = useState(null);
-    const [rounds, setRounds] = useState([]);
-    const [roundsMeta, setRoundsMeta] = useState({});
+    const [st, setSt] = useState(null);           // sequential state (one step only)
     const [pendingRound, setPendingRound] = useState(null);
     const [attempt, setAttempt] = useState(null);
     const [result, setResult] = useState(null);
@@ -25,7 +24,10 @@ export default function CandidateTest() {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
     }), [token]);
 
-    // bootstrap (guarded against StrictMode double-invoke)
+    const loadState = useCallback(async () => {
+        const r = await cax('get', '/candidate/state'); setSt(r.data); return r.data;
+    }, [cax]);
+
     const didBoot = useRef(false);
     useEffect(() => {
         if (didBoot.current) return;
@@ -36,7 +38,7 @@ export default function CandidateTest() {
                 setCampaign(c.data);
                 if (!c.data.open) { setPhase('closed'); return; }
                 if (token) {
-                    try { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadRounds(); setPhase('dashboard'); return; }
+                    try { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadState(); setPhase('flow'); return; }
                     catch { localStorage.removeItem(tokenKey); setToken(''); }
                 }
                 setPhase('login');
@@ -44,11 +46,6 @@ export default function CandidateTest() {
         })();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [campaignId]);
-
-    const loadRounds = useCallback(async () => {
-        const r = await cax('get', '/candidate/rounds'); setRounds(r.data.rounds || []);
-        setRoundsMeta({ test_date: r.data.test_date, date_state: r.data.date_state, today_ist: r.data.today_ist, participation_number: r.data.participation_number });
-    }, [cax]);
 
     if (phase === 'loading') return <Center>Loading…</Center>;
     if (phase === 'closed') return <Center><div className="text-center"><LockKey size={48} className="mx-auto mb-4 text-slate-400" /><p className="text-lg font-medium text-slate-700">{campaign?.name || 'Assessment'}</p><p className="text-slate-500 mt-2">{campaign?.message || 'This assessment is not currently available.'}</p></div></Center>;
@@ -61,16 +58,14 @@ export default function CandidateTest() {
         <div className="min-h-screen bg-slate-50 text-slate-900">
             <Header campaign={campaign} me={me} onLogout={() => { localStorage.removeItem(tokenKey); setToken(''); setPhase('login'); }} />
             <main className="max-w-3xl mx-auto px-4 py-8">
-                {phase === 'dashboard' && <Dashboard rounds={rounds} meta={roundsMeta} onStart={(r) => {
-                    setPendingRound(r);
-                    if (!me?.form_submitted && (me?.campaign?.form_fields?.length || 0) > 0 && r.order === Math.min(...rounds.map(x => x.order))) setPhase('form');
-                    else if (r.state === 'in_progress') resumeRound(r);
-                    else setPhase('instructions');
-                }} />}
-                {phase === 'form' && <FormScreen me={me} cax={cax} onDone={async () => { const m = await cax('get', '/candidate/me'); setMe(m.data); setPhase('instructions'); }} />}
-                {phase === 'instructions' && <Instructions round={pendingRound} onBegin={() => beginRound(pendingRound)} onBack={async () => { await loadRounds(); setPhase('dashboard'); }} />}
+                {phase === 'flow' && st && <FlowGate st={st}
+                    onFillForm={() => setPhase('form')}
+                    onBeginRound={(r) => { setPendingRound(r); setPhase('instructions'); }}
+                    onResume={(r) => resumeRound(r)} />}
+                {phase === 'form' && <FormScreen fields={st?.form_fields || []} cax={cax} onDone={async () => { await loadState(); setPhase('flow'); }} />}
+                {phase === 'instructions' && pendingRound && <Instructions round={pendingRound} onBegin={() => beginRound(pendingRound)} onBack={async () => { await loadState(); setPhase('flow'); }} />}
                 {phase === 'test' && attempt && <TestScreen attempt={attempt} cax={cax} onFinished={(res) => { setResult(res); setPhase('result'); }} />}
-                {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadRounds(); setPhase('dashboard'); }} />}
+                {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { await loadState(); setPhase('flow'); }} />}
             </main>
         </div>
     );
@@ -81,7 +76,7 @@ export default function CandidateTest() {
     }
     async function beginRound(r) {
         try { const a = await cax('post', `/candidate/rounds/${r.id}/start`); setAttempt(a.data); setPhase('test'); }
-        catch (e) { toast.error(e.response?.data?.detail || 'Could not start'); await loadRounds(); setPhase('dashboard'); }
+        catch (e) { toast.error(e.response?.data?.detail || 'Could not start'); await loadState(); setPhase('flow'); }
     }
 }
 
@@ -94,9 +89,64 @@ function Header({ campaign, me, onLogout }) {
             <div><div className="font-semibold text-slate-800" data-testid="camp-name">{campaign?.name}</div>
                 <div className="text-xs text-slate-500">{campaign?.job_role}</div></div>
             {me && <div className="ml-auto flex items-center gap-4"><span className="text-sm text-slate-600" data-testid="cand-name">{me.candidate?.name}</span>
-                <button onClick={onLogout} className="text-xs text-slate-400 hover:text-slate-600">Log out</button></div>}
+                <button onClick={onLogout} className="text-xs text-slate-400 hover:text-slate-600" data-testid="logout-btn">Log out</button></div>}
         </header>
     );
+}
+
+// ─────────────────────── Sequential flow gate (one step only) ───────────────────────
+function DateBanner({ st }) {
+    if (!st.test_date) return <div className="mb-6 rounded-xl px-4 py-3 text-sm border bg-amber-50 border-amber-200 text-amber-800" data-testid="no-date-banner">No test date has been assigned yet. Please contact the administrator.</div>;
+    const ds = st.date_state;
+    return (<div className={`mb-6 rounded-xl px-4 py-3 text-sm border flex items-center gap-2 ${ds === 'today' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : ds === 'before' ? 'bg-indigo-50 border-indigo-200 text-indigo-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`} data-testid="test-date-banner">
+        <span className="font-medium">Assigned test date: {st.test_date} (IST).</span>
+        <span>{ds === 'today' ? 'You may take your assessment today.' : ds === 'before' ? 'Please return on your assigned date to begin.' : 'Your assigned date has passed — contact the administrator.'}</span>
+    </div>);
+}
+
+function FlowGate({ st, onFillForm, onBeginRound, onResume }) {
+    if (st.stage === 'completed') {
+        return (<div className="bg-white border border-slate-200 rounded-xl p-8 text-center" data-testid="completion-screen">
+            <CheckCircle size={56} className="mx-auto text-emerald-500 mb-4" weight="fill" />
+            <h2 className="text-xl font-bold text-slate-800">Assessment Complete</h2>
+            <p className="text-sm text-slate-600 mt-3 max-w-md mx-auto" data-testid="completion-message">{st.neutral_message || 'Thank you for completing your assessment. Your responses have been submitted successfully.'}</p>
+        </div>);
+    }
+    if (st.stage === 'no_date' || (st.stage === 'scheduled')) {
+        return (<div data-testid="candidate-gate"><DateBanner st={st} />
+            {st.round && <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid="scheduled-round">
+                <h2 className="text-lg font-bold text-slate-800">Round {st.round.order}: {st.round.name}</h2>
+                <p className="text-sm text-slate-500 mt-2">{st.date_state === 'after' ? 'Your assigned test date has passed. Please contact the administrator.' : 'This round will be available on your assigned test date (IST).'}</p>
+            </div>}
+        </div>);
+    }
+    if (st.stage === 'needs_form') {
+        return (<div data-testid="candidate-gate"><DateBanner st={st} />
+            <div className="bg-white border border-slate-200 rounded-xl p-6">
+                <h2 className="text-lg font-bold text-slate-800 mb-1">Round {st.round?.order}: {st.round?.name}</h2>
+                <p className="text-sm text-slate-500 mb-4">Please complete your registration details to begin.</p>
+                <button onClick={onFillForm} data-testid="fill-form-btn" className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium">Continue to Registration</button>
+            </div></div>);
+    }
+    // stage 'round'
+    const r = st.round;
+    return (<div data-testid="candidate-gate"><DateBanner st={st} />
+        {st.is_next && <div className="mb-4 rounded-xl px-4 py-3 text-sm border bg-emerald-50 border-emerald-200 text-emerald-800" data-testid="next-round-message">{st.neutral_message || 'Your next assessment round is available.'}</div>}
+        <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid={`round-card-${r.id}`}>
+            <div className="flex items-start gap-3">
+                <div className="flex-1 min-w-0">
+                    <div className="font-semibold text-slate-800">Round {r.order}: {r.name}</div>
+                    <div className="text-xs text-slate-500 mt-1 flex gap-3 flex-wrap">
+                        <span>{r.duration_minutes} min</span><span>{r.max_questions} questions</span>
+                        {r.activity_enforcement && <span className="text-amber-600">Screen-activity monitored ({r.inactivity_threshold_seconds}s)</span>}
+                    </div>
+                </div>
+                {st.active_attempt_id
+                    ? <button onClick={() => onResume(r)} data-testid={`resume-round-${r.id}`} className="bg-amber-500 hover:bg-amber-600 text-white rounded-lg px-5 py-2.5 text-sm font-medium whitespace-nowrap">Resume</button>
+                    : <button onClick={() => onBeginRound(r)} data-testid={`start-round-${r.id}`} className="bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg px-5 py-2.5 text-sm font-medium whitespace-nowrap">{st.is_retake ? 'Start Retake' : 'Start Round'}</button>}
+            </div>
+        </div>
+    </div>);
 }
 
 // ─────────────────────── Login ───────────────────────
@@ -171,66 +221,8 @@ function LoginScreen({ campaign, campaignId, onLogin }) {
     );
 }
 
-// ─────────────────────── Dashboard ───────────────────────
-const STATE_LABEL = {
-    needs_form: { t: 'Start Round', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Not started', bc: 'bg-slate-100 text-slate-600' },
-    available: { t: 'Start Round', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Available', bc: 'bg-indigo-50 text-indigo-700' },
-    in_progress: { t: 'Resume', c: 'bg-amber-500 hover:bg-amber-600', badge: 'In progress', bc: 'bg-amber-50 text-amber-700' },
-    retake_available: { t: 'Start Retake', c: 'bg-indigo-600 hover:bg-indigo-700', badge: 'Retake approved', bc: 'bg-emerald-50 text-emerald-700' },
-    completed: { t: null, badge: 'Completed', bc: 'bg-slate-100 text-slate-600' },
-    locked: { t: null, badge: 'Locked', bc: 'bg-slate-100 text-slate-400' },
-    scheduled: { t: null, badge: 'Scheduled', bc: 'bg-slate-100 text-slate-500' },
-};
-
-function Dashboard({ rounds, meta = {}, onStart }) {
-    const ds = meta.date_state;
-    return (
-        <div data-testid="candidate-dashboard">
-            <h2 className="text-lg font-bold text-slate-800 mb-1">Your Assessment</h2>
-            <p className="text-sm text-slate-500 mb-4">Complete each round in order on your assigned date. You can take a break between rounds.</p>
-            {meta.test_date && (
-                <div className={`mb-6 rounded-xl px-4 py-3 text-sm border flex items-center gap-2 ${ds === 'today' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : ds === 'before' ? 'bg-indigo-50 border-indigo-200 text-indigo-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`} data-testid="test-date-banner">
-                    <span className="font-medium">Assigned test date: {meta.test_date} (IST).</span>
-                    <span>{ds === 'today' ? 'You can take your rounds today.' : ds === 'before' ? 'Please come back on your assigned date to begin.' : 'Your assigned date has passed — contact the administrator.'}</span>
-                </div>
-            )}
-            {!meta.test_date && <div className="mb-6 rounded-xl px-4 py-3 text-sm border bg-amber-50 border-amber-200 text-amber-800" data-testid="no-date-banner">No test date has been assigned yet. Please contact the administrator.</div>}
-            <div className="space-y-4">
-                {rounds.map(r => {
-                    const s = STATE_LABEL[r.state] || STATE_LABEL.locked;
-                    return (
-                        <div key={r.id} className="bg-white border border-slate-200 rounded-xl p-5" data-testid={`round-card-${r.id}`}>
-                            <div className="flex items-start gap-3">
-                                <div className="flex-1 min-w-0">
-                                    <div className="flex items-center gap-2">
-                                        <span className="font-semibold text-slate-800">Round {r.order}: {r.name}</span>
-                                        <span className={`text-[10px] uppercase font-semibold px-2 py-0.5 rounded ${s.bc}`} data-testid={`round-state-${r.id}`}>{s.badge}</span>
-                                    </div>
-                                    <div className="text-xs text-slate-500 mt-1 flex gap-3 flex-wrap">
-                                        <span>{r.duration_minutes} min</span><span>{r.max_questions} questions</span>
-                                        {r.activity_enforcement && <span className="text-amber-600">Screen-activity monitored ({r.inactivity_threshold_seconds}s)</span>}
-                                    </div>
-                                    {r.state === 'completed' && (
-                                        <div className={`mt-3 text-sm rounded-lg px-3 py-2 ${r.shortlisted ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
-                                            Score {r.score}/{r.max_score} — {r.shortlisted ? r.shortlist_message : r.not_shortlisted_message}
-                                        </div>
-                                    )}
-                                </div>
-                                {s.t && <button onClick={() => onStart(r)} data-testid={`start-round-${r.id}`} className={`${s.c} text-white rounded-lg px-5 py-2.5 text-sm font-medium whitespace-nowrap`}>{s.t}</button>}
-                                {r.state === 'locked' && <span className="text-xs text-slate-400 whitespace-nowrap self-center">Complete previous round</span>}
-                                {r.state === 'scheduled' && <span className="text-xs text-slate-400 whitespace-nowrap self-center" data-testid={`scheduled-${r.id}`}>Available on your test date</span>}
-                            </div>
-                        </div>
-                    );
-                })}
-            </div>
-        </div>
-    );
-}
-
 // ─────────────────────── Form ───────────────────────
-function FormScreen({ me, cax, onDone }) {
-    const fields = me?.campaign?.form_fields || [];
+function FormScreen({ fields = [], cax, onDone }) {
     const [vals, setVals] = useState({});
     const [busy, setBusy] = useState(false);
     const submit = async () => {
@@ -392,13 +384,16 @@ function TestScreen({ attempt, cax, onFinished }) {
     };
     const blurText = (q) => { if (textTimer.current) clearTimeout(textTimer.current); const a = answers[q.q_id]; if (a) save(q.q_id, { text: a.text }); };
 
+    const [submitting, setSubmitting] = useState(false);
     const submit = async () => {
+        if (submitting || finishedRef.current) return;
+        setSubmitting(true);
         if (textTimer.current) clearTimeout(textTimer.current);
         // flush the current question's text answer, then await any in-flight save
         if (q.type !== 'mcq' && answers[q.q_id]) { await save(q.q_id, { text: answers[q.q_id].text }); }
         try { await pendingSave.current; } catch {}
         try { await cax('post', `/candidate/attempts/${aid}/submit`); finalize({ status: 'submitted' }); }
-        catch (e) { toast.error('Submit failed'); }
+        catch (e) { toast.error('Submit failed'); setSubmitting(false); }
     };
 
     const q = questions[idx];
@@ -462,7 +457,7 @@ function TestScreen({ attempt, cax, onFinished }) {
                         {questions.length - answered > 0 && <p className="text-xs text-slate-500 mb-4" data-testid="unanswered-list">Unanswered: {questions.map((x, i) => (answers[x.q_id] && (answers[x.q_id].selected_option_id || answers[x.q_id].text)) ? null : i + 1).filter(Boolean).join(', ')}</p>}
                         <p className="text-sm text-slate-500 mb-5">You cannot change answers after submitting.</p>
                         <div className="flex gap-3">
-                            <button onClick={submit} data-testid="confirm-submit-yes" className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium text-sm">Submit</button>
+                            <button onClick={submit} disabled={submitting} data-testid="confirm-submit-yes" className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium text-sm disabled:opacity-60">{submitting ? 'Submitting…' : 'Submit'}</button>
                             <button onClick={() => setConfirmSubmit(false)} className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm">Keep going</button>
                         </div>
                     </div>
@@ -474,19 +469,17 @@ function TestScreen({ attempt, cax, onFinished }) {
 
 // ─────────────────────── Result ───────────────────────
 function ResultScreen({ result, onContinue }) {
-    const good = result.shortlisted;
+    const [busy, setBusy] = useState(false);
+    const go = async () => { setBusy(true); try { await onContinue(); } finally { setBusy(false); } };
     return (
         <div className="bg-white border border-slate-200 rounded-xl p-8 text-center" data-testid="result-screen">
-            {good ? <CheckCircle size={56} className="mx-auto text-emerald-500 mb-4" weight="fill" /> : <XCircle size={56} className="mx-auto text-slate-400 mb-4" weight="fill" />}
+            <CheckCircle size={56} className="mx-auto text-emerald-500 mb-4" weight="fill" />
             <h2 className="text-xl font-bold text-slate-800">Round Complete</h2>
-            {result.submission_reason === 'AUTO_SUBMITTED_SCREEN_INACTIVE' && <p className="text-sm text-amber-600 mt-1">Auto-submitted — you left the test screen.</p>}
-            {result.submission_reason === 'TIME_EXPIRED' && <p className="text-sm text-amber-600 mt-1">Auto-submitted — time expired.</p>}
-            {typeof result.score === 'number' && <p className="text-3xl font-bold text-slate-800 mt-4" data-testid="result-score">{result.score}<span className="text-lg text-slate-400">/{result.max_score}</span></p>}
-            {result.message && <p className="text-sm text-slate-600 mt-4 max-w-md mx-auto" data-testid="result-message">{result.message}</p>}
+            <p className="text-sm text-slate-600 mt-4 max-w-md mx-auto" data-testid="result-message">{result.message || 'Thank you for completing your assessment. Your responses have been submitted successfully.'}</p>
             <div className="mt-8">
                 {result.has_next_round
-                    ? <button onClick={onContinue} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm">{result.continue_label || 'Continue to Next Round'}</button>
-                    : <button onClick={onContinue} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm">{result.final_label || 'Finish'}</button>}
+                    ? <button onClick={go} disabled={busy} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm disabled:opacity-60">{busy ? 'Loading…' : (result.continue_label || 'Continue to Next Round')}</button>
+                    : <button onClick={go} disabled={busy} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm disabled:opacity-60">{busy ? 'Loading…' : (result.final_label || 'Finish')}</button>}
             </div>
         </div>
     );

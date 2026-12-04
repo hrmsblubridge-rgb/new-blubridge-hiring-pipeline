@@ -91,7 +91,8 @@ for q in st["questions"]:
 summ = cq("get", f"/candidate/attempts/{st['id']}/summary", t1).json()
 ck("answer summary after answering", summ["answered"] == 2 and summ["unanswered"] == 0, str(summ))
 res = cq("post", f"/candidate/attempts/{st['id']}/submit", t1).json()
-ck("R1 shortlisted", res["shortlisted"] is True, str(res))
+att_r1 = db.at_attempts.find_one({"_id": ObjectId(st["id"])})
+ck("R1 shortlisted", att_r1["shortlisted"] is True, str(att_r1.get("shortlisted")))
 # complete R2 so participation #1 completes
 st2 = cq("post", f"/candidate/rounds/{r2}/start", t1).json()
 cq("post", f"/candidate/attempts/{st2['id']}/answer", t1, json={"q_id": st2["questions"][0]["q_id"], "text": "OK"})
@@ -111,12 +112,13 @@ ck("participation #2 recorded", bool(db.at_participations.find_one({"campaign_id
 ck("repeat auth consumed", (db.at_authorizations.find_one({"campaign_id": cA, "candidate_id": id1, "type": "repeat_same_campaign"}) or {}).get("consumed") is True)
 
 # ═══ 3) different-campaign authorization ═══
-id1b, pw1b = mk_cand(cB, e1, "DateUser", TODAY)   # same email, different campaign
-t1b = login(cB, e1, pw1b)
+# manual add of the same identity to another campaign is blocked (global duplicate rule)
+ck("manual add same identity to another campaign blocked", a("post", f"/campaigns/{cB}/candidates", json={"name": "DateUser", "email": e1, "test_date": TODAY}).status_code == 409)
+# the different-campaign authorization reuses the canonical identity and creates the cB record
+a("post", "/authorizations", json={"type": "different_campaign", "campaign_id": cB, "candidate_id": id1, "test_date": TODAY, "reason": "cross campaign"})
+id1b = str(db.at_candidates.find_one({"campaign_id": cB, "email": e1})["_id"])
+t1b = login(cB, e1, pw1)
 cq("post", "/candidate/form", t1b, json={"responses": {"full_name": "DateUser"}})
-rr = cq("post", f"/candidate/rounds/{r1}/start", t1b)
-ck("different campaign blocked without auth", rr.status_code == 403 and "another assessment" in rr.text.lower(), rr.text)
-a("post", "/authorizations", json={"type": "different_campaign", "campaign_id": cB, "candidate_id": id1b, "test_date": TODAY, "reason": "cross campaign"})
 st = cq("post", f"/candidate/rounds/{r1}/start", t1b)
 ck("different campaign allowed after auth", st.status_code == 200, st.text)
 

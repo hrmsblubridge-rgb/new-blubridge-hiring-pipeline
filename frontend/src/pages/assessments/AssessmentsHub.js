@@ -7,7 +7,7 @@ import RoundsManager from './RoundsManager';
 
 const API = process.env.REACT_APP_BACKEND_URL;
 const ax = axios.create({ baseURL: `${API}/api/assess/admin`, withCredentials: true });
-const err = (e, f) => toast.error(e.response?.data?.detail || f || 'Failed');
+const err = (e, f) => { const d = e.response?.data?.detail; toast.error((d && typeof d === 'object' ? d.message : d) || f || 'Failed'); };
 const inp = 'w-full bg-[#18181b] border border-[#27272a] rounded-md px-3 py-2 text-sm text-white outline-none focus:border-indigo-500';
 const STATUS = { draft: 'bg-zinc-800 text-zinc-300', published: 'bg-emerald-900/40 text-emerald-300', paused: 'bg-amber-900/40 text-amber-300', closed: 'bg-rose-900/40 text-rose-300' };
 
@@ -251,12 +251,17 @@ function CandidatesTab() {
 function AddCandidate({ cid, onClose, onCred }) {
     const [f, setF] = useState({ campaign_id: cid || '', name: '', email: '', phone: '', job_role: '', test_date: '', use_phone_as_password: true, password: '' });
     const [campaigns, setCampaigns] = useState([]);
+    const [busy, setBusy] = useState(false);
+    const [conflicts, setConflicts] = useState([]);
     useEffect(() => { ax.get('/campaigns').then(r => setCampaigns(r.data.campaigns || [])).catch(() => {}); }, []);
     const save = async () => {
         if (!f.campaign_id) { toast.error('Select a test campaign'); return; }
         if (!f.name || !f.email || !f.phone || !f.test_date) { toast.error('Name, email, phone and test date are required'); return; }
         if (f.use_phone_as_password === false && !f.password) { toast.error('A separate password is required when "Use phone as password" is No'); return; }
-        try { const r = await ax.post(`/campaigns/${f.campaign_id}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); } catch (e) { err(e); }
+        setBusy(true); setConflicts([]);
+        try { const r = await ax.post(`/campaigns/${f.campaign_id}/candidates`, f); if (r.data.temp_password) onCred(r.data.temp_password); toast.success('Added'); onClose(); }
+        catch (e) { const d = e.response?.data?.detail; if (d && typeof d === 'object' && d.conflicts) setConflicts(d.conflicts); err(e); }
+        finally { setBusy(false); }
     };
     return (<Modal title="Add Candidate" onClose={onClose}>
         <Field label="Test Campaign *">
@@ -274,7 +279,12 @@ function AddCandidate({ cid, onClose, onCred }) {
                 <option value="no">No — set a separate test password</option>
             </select></Field>
         {f.use_phone_as_password === false && <Field label="Separate Test Password *"><input className={inp} data-testid="cand-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} /></Field>}
-        <button onClick={save} data-testid="save-candidate" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium">Add Candidate</button></Modal>);
+        {conflicts.length > 0 && <div className="mb-3 rounded border border-rose-800 bg-rose-950/40 p-2.5 text-xs" data-testid="dup-conflicts">
+            <div className="text-rose-300 font-medium mb-1">Duplicate candidate — creation blocked:</div>
+            {conflicts.map((c, i) => <div key={i} className="text-rose-200">{c.fields.join(' & ')} matches <b>{c.candidate.name}</b> &lt;{c.candidate.email}&gt; {c.candidate.phone}{c.candidate.archived ? ' (archived)' : ''}</div>)}
+            <div className="text-rose-400 mt-1">To let this person take another campaign, use "Allow Another Test → different campaign".</div>
+        </div>}
+        <button onClick={save} disabled={busy} data-testid="save-candidate" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium disabled:opacity-60">{busy ? 'Saving…' : 'Add Candidate'}</button></Modal>);
 }
 
 function EditCandidate({ cand, onClose }) {

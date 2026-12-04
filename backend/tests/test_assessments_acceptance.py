@@ -82,11 +82,13 @@ for q in s1["questions"]:
         val = "Paris" if "France" in q["text"] else "blue"  # 'blue' != 'Blue' -> 0
         cq("post", f"/candidate/attempts/{s1['id']}/answer", t1, json={"q_id": q["q_id"], "text": val})
 res1 = cq("post", f"/candidate/attempts/{s1['id']}/submit", t1).json()
+att1 = db.at_attempts.find_one({"_id": ObjectId(s1["id"])})
 # expected: all MCQ correct (=number of mcq picked) + Paris correct(1) + 'blue' wrong(0)
 mcq_n = sum(1 for q in s1["questions"] if q["type"] == "mcq")
 exact_correct = sum(1 for q in s1["questions"] if q["type"] != "mcq" and "France" in q["text"])
-ck("strict scoring MCQ=1 + exact case-sensitive", res1["score"] == mcq_n + exact_correct, f"score={res1['score']} expected={mcq_n+exact_correct}")
-ck("R1 shortlisted (>= threshold 2)", res1["shortlisted"] is True, str(res1))
+ck("strict scoring MCQ=1 + exact case-sensitive", att1["score"] == mcq_n + exact_correct, f"score={att1['score']} expected={mcq_n+exact_correct}")
+ck("R1 shortlisted (>= threshold 2)", att1["shortlisted"] is True, str(att1.get("shortlisted")))
+ck("candidate submit response hides score/shortlisted", "score" not in res1 and "shortlisted" not in res1, str(res1))
 
 # ── D) Round 2 later same day, independent timer ──
 s2 = cq("post", f"/candidate/rounds/{r2}/start", t1).json()
@@ -99,14 +101,16 @@ cq("post", f"/candidate/attempts/{s2['id']}/submit", t1)
 
 # ── G) candidate cannot self-repeat / self-start another campaign / self-retake ──
 ck("cannot self-repeat same campaign", cq("post", f"/candidate/rounds/{r1}/start", t1).status_code == 403)
-id1b, pw1b = mk(cB, e1, TODAY)  # same email, other campaign
-t1b = login(cB, e1, pw1b); cq("post", "/candidate/form", t1b, json={"responses": {"full_name": "Cand One"}})
-ck("cannot self-join different campaign", cq("post", f"/candidate/rounds/{r1}/start", t1b).status_code == 403)
+# manual add of an existing identity to another campaign is now blocked (global duplicate rule)
+ck("manual add of existing email to another campaign blocked", a("post", f"/campaigns/{cB}/candidates", json={"name": "Cand One", "email": e1, "test_date": TODAY}).status_code == 409)
 
 # ── H) admin authorizations (mandatory reason) ──
 ck("authorization requires a reason (empty -> 400)", a("post", "/authorizations", json={"type": "repeat_same_campaign", "campaign_id": cid, "candidate_id": id1, "reason": ""}).status_code == 400)
 ck("authorize same-campaign", a("post", "/authorizations", json={"type": "repeat_same_campaign", "campaign_id": cid, "candidate_id": id1, "test_date": TODAY, "reason": "second chance"}).status_code == 200)
-ck("authorize different-campaign", a("post", "/authorizations", json={"type": "different_campaign", "campaign_id": cB, "candidate_id": id1b, "test_date": TODAY, "reason": "cross"}).status_code == 200)
+ck("authorize different-campaign (reuses identity)", a("post", "/authorizations", json={"type": "different_campaign", "campaign_id": cB, "candidate_id": id1, "test_date": TODAY, "reason": "cross"}).status_code == 200)
+id1b = str(db.at_candidates.find_one({"campaign_id": cB, "email": e1})["_id"])
+ck("different-campaign record created from canonical identity", bool(id1b))
+t1b = login(cB, e1, pw1); cq("post", "/candidate/form", t1b, json={"responses": {"full_name": "Cand One"}})
 # ── I) no-repeat across participations (same campaign) ──
 s1b = cq("post", f"/candidate/rounds/{r1}/start", t1).json()
 ck("repeat participation starts (authorized)", len(s1b.get("questions", [])) == 3, str(s1b)[:120])

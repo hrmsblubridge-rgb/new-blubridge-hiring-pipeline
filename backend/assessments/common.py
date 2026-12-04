@@ -140,6 +140,33 @@ def norm_phone(v) -> str:
     return digits[-10:] if len(digits) >= 10 else digits
 
 
+async def identity_conflicts(email_norm: str, phone_norm: str):
+    """Global duplicate-identity check across ALL assessment candidates (every
+    campaign, including archived). Returns [{fields:[...], candidate:{...}}] for
+    each existing candidate whose normalized email OR phone matches."""
+    clauses = []
+    if email_norm:
+        clauses.append({"email": email_norm})
+    if phone_norm:
+        clauses.append({"phone": phone_norm})
+    if not clauses:
+        return []
+    out = []
+    async for c in _db.at_candidates.find({"$or": clauses}):
+        fields = []
+        if email_norm and c.get("email") == email_norm:
+            fields.append("email")
+        if phone_norm and c.get("phone") == phone_norm:
+            fields.append("phone")
+        if not fields:
+            continue
+        out.append({"fields": fields,
+                    "candidate": {"id": sid(c["_id"]), "name": c.get("name", ""),
+                                  "email": c.get("email", ""), "phone": c.get("phone", ""),
+                                  "campaign_id": c.get("campaign_id"), "archived": bool(c.get("archived"))}})
+    return out
+
+
 # ─────────────────────────── candidate auth tokens ───────────────────────────
 def issue_candidate_token(candidate_id: str, campaign_id: str) -> str:
     payload = {
@@ -516,6 +543,7 @@ async def ensure_assess_indexes():
         await _db.at_candidates.create_index([("campaign_id", 1), ("email", 1)], unique=True)
         await _db.at_candidates.create_index([("campaign_id", 1), ("phone", 1)])
         await _db.at_candidates.create_index([("email", 1)])
+        await _db.at_candidates.create_index([("phone", 1)])
         # attempts unique key now includes participation_number (multi-participation support)
         try:
             await _db.at_attempts.drop_index("campaign_id_1_round_id_1_candidate_id_1_attempt_number_1")
