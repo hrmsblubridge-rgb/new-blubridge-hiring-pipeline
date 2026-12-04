@@ -279,10 +279,10 @@ function AddCandidate({ cid, onClose, onCred }) {
                 <option value="no">No — set a separate test password</option>
             </select></Field>
         {f.use_phone_as_password === false && <Field label="Separate Test Password *"><input className={inp} data-testid="cand-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} /></Field>}
-        {conflicts.length > 0 && <div className="mb-3 rounded border border-rose-800 bg-rose-950/40 p-2.5 text-xs" data-testid="dup-conflicts">
-            <div className="text-rose-300 font-medium mb-1">Duplicate candidate — creation blocked:</div>
-            {conflicts.map((c, i) => <div key={i} className="text-rose-200">{c.fields.join(' & ')} matches <b>{c.candidate.name}</b> &lt;{c.candidate.email}&gt; {c.candidate.phone}{c.candidate.archived ? ' (archived)' : ''}</div>)}
-            <div className="text-rose-400 mt-1">To let this person take another campaign, use "Allow Another Test → different campaign".</div>
+        {conflicts.length > 0 && <div className="mb-3 rounded border border-rose-300 bg-rose-50 p-2.5 text-xs" data-testid="dup-conflicts">
+            <div className="text-rose-800 font-semibold mb-1">Duplicate candidate — creation blocked:</div>
+            {conflicts.map((c, i) => <div key={i} className="text-rose-700">{c.fields.join(' & ')} matches <b>{c.candidate.name}</b> &lt;{c.candidate.email}&gt; {c.candidate.phone}{c.candidate.archived ? ' (archived)' : ''}</div>)}
+            <div className="text-rose-600 mt-1">To let this person take another campaign, use "Allow Another Test → different campaign".</div>
         </div>}
         <button onClick={save} disabled={busy} data-testid="save-candidate" className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-600 rounded font-medium disabled:opacity-60">{busy ? 'Saving…' : 'Add Candidate'}</button></Modal>);
 }

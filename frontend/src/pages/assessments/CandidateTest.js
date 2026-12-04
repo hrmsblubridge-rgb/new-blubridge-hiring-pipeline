@@ -137,7 +137,7 @@ function FlowGate({ st, onFillForm, onBeginRound, onResume }) {
                 <div className="flex-1 min-w-0">
                     <div className="font-semibold text-slate-800">Round {r.order}: {r.name}</div>
                     <div className="text-xs text-slate-500 mt-1 flex gap-3 flex-wrap">
-                        <span>{r.duration_minutes} min</span><span>{r.max_questions} questions</span>
+                        <span>{r.duration_minutes} min</span><span>{r.max_questions} question{r.max_questions === 1 ? '' : 's'}</span>
                         {r.activity_enforcement && <span className="text-amber-600">Screen-activity monitored ({r.inactivity_threshold_seconds}s)</span>}
                     </div>
                 </div>
@@ -275,7 +275,7 @@ function Instructions({ round, onBegin, onBack }) {
         <div className="bg-white border border-slate-200 rounded-xl p-6" data-testid="instructions-screen">
             <button onClick={onBack} className="text-xs text-slate-400 hover:text-slate-600 mb-3">← Back</button>
             <h2 className="text-lg font-bold text-slate-800 mb-1">Round {round.order}: {round.name}</h2>
-            <p className="text-sm text-slate-500 mb-4">{round.duration_minutes} minutes · {round.max_questions} questions</p>
+            <p className="text-sm text-slate-500 mb-4">{round.duration_minutes} minutes · {round.max_questions} question{round.max_questions === 1 ? '' : 's'}</p>
             {round.instructions && <div className="text-sm text-slate-700 whitespace-pre-wrap bg-slate-50 rounded-lg p-4 mb-4">{round.instructions}</div>}
             {round.activity_enforcement && (
                 <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-4 flex gap-3" data-testid="activity-warning">

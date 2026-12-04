@@ -1,0 +1,30 @@
+{
+  "summary": "Frontend-only E2E of the 4 approved areas. (A) Sequential flow: after login the candidate saw only the registration step for Round 1, then a single round card for Round 1. After submitting Round 1 and clicking Continue they saw a single Round 2 card with the next-round-message banner. Round 1 never appeared again, and there was no round list. Reload and logout/re-login both landed directly on Round 2. (B) Privacy: the rendered text of every candidate screen (gate, form, test, result, R2 gate, reload, re-login) was checked against /\\d+\\s*\\/\\s*\\d+|%|shortlist|reject|score|passed|failed|qualified/i with 0 matches. Every /api/assess/candidate/* and /public/* response body was also scanned for score/percent/shortlist/reject/passed/is_correct/correct_option/decision/qualified with 0 matches. The result screen shows the neutral message 'Your next assessment round is available.' with a green check and no pass/fail styling. (C) Loading states: double-clicking confirm-submit-yes showed 'Submitting…' with the button disabled, and only 1 POST /submit was sent. Double-clicking continue-next-round showed 'Loading…' with the button disabled. save-candidate showed 'Saving…' with the button disabled. (D) Admin duplicate check: the Add Candidate modal has the add-cand-campaign dropdown, preselected to E2E_Seq_1796364989. The existing email was blocked (409) and dup-conflicts showed 'email matches E2E Dup Target <e2e_dup_1796364989@t.dev> 9496364989'. A new email with the existing phone 9496364989 was also blocked (409) with 'phone matches E2E Dup Target'. No candidate was created. Admin view is unaffected: in Results -> View Full Result, the admin sees 1/1 (100%), ✓1 ✗0, Automatic: shortlisted / Final: shortlisted, and Review answers.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Admin Add Candidate modal - dup-conflicts box", "issues": ["The global light-theme override in the admin shell makes the box render light pink. On that background, the heading 'Duplicate candidate — creation blocked' (text-rose-300) and the hint line (text-rose-400) have very low contrast and are hard to read. Use darker rose text (e.g. text-rose-700/800) or a solid rose-50 background with rose-800 text."]},
+      {"screen": "Candidate round card", "issues": ["Minor grammar: '1 questions' should be '1 question' (pluralize)."]},
+      {"screen": "Admin Results consolidated table", "issues": ["Minor: the 'Final Decision' column shows the outcome 'in_progress' instead of a decision label. Consider 'Pending'/'In progress' styling."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Improve contrast of the dup-conflicts text in the Add Candidate modal (rose-300/400 on light pink is barely readable)",
+    "Optional: pluralize 'questions' on the candidate round card / instructions"
+  ],
+  "critical_code_review_comments": [
+    "CandidateTest.js logout handler clears the token but does not reset me/st state. This is harmless today because login forces window.location.reload(), but it would be fragile if the reload is removed.",
+    "FlowGate needs_form stage renders no round-card-* testid (only candidate-gate). Fine functionally; this note is only for test authors.",
+    "AssessmentsHub.js is about 598 lines and CandidateTest.js about 487. Both are approaching the 700-line split threshold."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "100% (7/7 requested flows passed)"},
+  "seed_data_creation": "None created. Both duplicate attempts returned 409, so nothing needs cleanup. NOTE: the seeded candidate e2e_new_1796364989@t.dev was consumed. It completed the form and Round 1 (submitted, internally shortlisted) and now sits on Round 2, not started.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Candidate e2e_new_1796364989@t.dev is now at Round 2 (not started) of campaign 6b125ac1559d4a0c1fcacfe3. A fresh synthetic candidate is needed to re-run the form->R1->R2 walk. The admin campaign picker loads its options asynchronously (about 2s), so wait for the options before calling select_option. Admin login: username-input/password-input/login-submit-btn at /login.",
+  "test_credentials": "From /app/memory/test_credentials.md: Admin User/Admin User; candidate e2e_new_1796364989@t.dev / Test@12345 (worked)."
+}
