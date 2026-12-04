@@ -186,3 +186,17 @@ playback ALL PASS). RECORDING_ENABLED restored OFF (fail-closed) in .env + tmpfs
 when absent. Dev DB hiring_ai_testing only; hr_analytics untouched; no deploy; no live messaging.
 Known limitation: real screen/camera/mic CAPTURE still needs a human (getDisplayMedia can't be granted
 in automation); the 3s/5s capture windows from the prior correction remain manual-verify only.
+
+## 2026-12-04 — Deploy fix: remove passlib, use bcrypt directly
+
+Render deploy failed: `ModuleNotFoundError: No module named 'passlib'` — backend/assessments/common.py
+imported passlib's CryptContext but passlib was not in the deployed commit's requirements.txt.
+Fix: dropped passlib entirely; hash_password()/verify_password() now call bcrypt.hashpw / bcrypt.checkpw
+directly (72-byte limit), and bcrypt==4.1.3 is already a committed+installed dependency. Behavior
+preserved: bcrypt.checkpw verifies the existing passlib-generated `$2b$12$` hashes identically.
+Verified by testing_agent (iteration_82): candidate login with a hash created by the OLD passlib code
+succeeds, wrong password is rejected (401), admin login works, assessments hub + candidate list load
+with no 5xx. Backend self-test jobrole_slug 26/26. No passlib import remains.
+NOTE for deploy: the app deploys from GitHub — Save to GitHub then redeploy to pick up this fix.
+RECORDING_ENABLED remains fail-closed (code defaults false when unset); ensure the production secret
+is false/unset unless R2 is configured, else enabling it without storage would block candidates.

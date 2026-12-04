@@ -1,0 +1,24 @@
+{
+  "summary": "Frontend E2E verification of the fix that replaced passlib with bcrypt. Everything passes. (1) Candidate password login at /assessment/custom-dev-slug-1796402150: the login card renders. A wrong password returns 401 with the toast 'Invalid credentials. Please check your details and try again.', the login card stays up and no assess token is stored. The correct password 'Test@12345' returns 200, the token assess_token_custom-dev-slug-1796402150 is stored, and after the reload the /candidate/me, /state and /recording/config calls all return 200. The 'Assessment Complete' screen then shows with the candidate name 'JR Cand' and a Log out button. The hash was made by the old passlib code, so this shows bcrypt.checkpw still accepts existing hashes. (2) Admin login with 'Admin User'/'Admin User' goes to /home and the modules dashboard loads. (3) The /assessments hub loads (67 campaigns) and the Candidate List tab works: GET /api/assess/admin/campaigns/{id}/candidates returns 200 for both campaigns named 'BluBridge Dev Role Assessment 1796402150'. Campaign 6b12ebe8df00fdebf72a8386 lists JR Cand (completed) and Imp One. No 5xx responses anywhere.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Optional cleanup: passlib==1.7.4 is still listed in backend/requirements.txt. It does no harm, since no .py file imports passlib any more. Remove it to finish dropping the dependency if you want."
+  ],
+  "critical_code_review_comments": [
+    "common.py: hash_password and verify_password use bcrypt directly and cut input at 72 bytes, the same as passlib's default (no truncate_error). verify_password catches all exceptions and returns False, which is safe for malformed hashes.",
+    "On the public candidate page, GET /api/auth/check returns 401 (the admin auth check runs there too). This is harmless noise in the console, not something this fix introduced.",
+    "Two campaigns share the name 'BluBridge Dev Role Assessment 1796402150'. The first one in the picker has 0 candidates, which could confuse anyone testing by name."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "100% (3/3 flows)"},
+  "seed_data_creation": "None. Only read-only checks and logins were done, nothing was created or changed.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Candidate jr1796402150@t.dev / Test@12345 belongs to campaign 6b12ebe8df00fdebf72a8386 (slug custom-dev-slug-1796402150) and is already 'completed', so after login it lands on completion-screen. The candidate login UI resolves the login method when the email field loses focus (onBlur), so blur the email before filling login-secret. After a successful login the page reloads and briefly shows 'Loading…'; wait about 5 seconds. The admin candidate picker (cand-campaign-picker) is disabled while loading; wait for its options before selecting."
+}
