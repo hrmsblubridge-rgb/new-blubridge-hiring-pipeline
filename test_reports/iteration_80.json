@@ -1,0 +1,35 @@
+{
+  "summary": "Frontend-only test (Playwright, 1920x1080) of the BluBridge logo, the admin assessments hub regressions (slug/Copy Link, Job Role) and the new synchronized dual-video recording viewer. The candidate login page at /assessment/custom-dev-slug-1796394669 renders fine (NOT stuck on Loading). login-logo src=/blubridge-logo.webp, naturalWidth=147, complete, alt='BluBridge Technologies', no page errors. Admin login works (Admin User), /assessments shows all 4 tabs (Test Campaigns, Create Rounds, Candidate List, Results). Campaign cards show a /assessment/<slug> line and a 'Link' button. The Edit Campaign modal shows campaign-slug-input (pre-filled) and campaign-copy-link: headless clipboard was denied, so the fallback toast shows the full URL. Candidate List has a Job Role column, and both cand-job-role (Add) and edit-job-role (Edit) inputs show. In Results > campaign 'Test1' (6b124287ab536f71718c5f4e) > test2 #1 > View Full Result, the Recordings panel shows 2 'Watch Both Recordings' buttons. sync-player mounts with sync-screen-video and sync-camera-video plus all 8 shared controls (sync-play, sync-pause after toggle, sync-restart, sync-seek, sync-mute, sync-volume, sync-fullscreen, sync-close). Mute and volume work, clicking inside the player does not close it, and Close unmounts it. IMPORTANT: this campaign holds REAL MediaRecorder webm media, not the synthetic blobs (frames render: screen 1920px wide, camera 640px wide). Testing it exposed a CRITICAL playback bug: Play Both / Seek / Restart do nothing and the time display stays at 0:00 / 0:00.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "SyncPlayer (AssessmentsHub.js ~L620-652)", "issue": "On real recordings Play Both does not play either video. Both stay paused at currentTime=0, the button switches to 'Pause Both', the time shows '0:00 / 0:00', the seek slider has max=0 and Restart/Seek do nothing. Cause: Chrome MediaRecorder WebM has no Duration element, so video.duration === Infinity. dur() returns 0, so total=0, and apply() returns early on !isFinite(v.duration), so play()/currentTime are never called. Verified fix: on loadedmetadata, if duration is Infinity, set v.currentTime=1e101, wait for 'durationchange' (duration becomes finite: 53.227s / 53.71s), set currentTime=0, then recompute(). With that done in-page, Play Both played both videos in sync (3.00s vs 2.96s). A server-side alternative is to write the duration/cues into the assembled webm (e.g. ffmpeg remux) in /stream.", "selector": "[data-testid='sync-play'], [data-testid='sync-seek']", "priority": "CRITICAL"},
+      {"component": "RecordingsPanel duration", "issue": "The first attempt group shows duration '—' for Screen and Camera (duration_ms missing) while the second shows 0m 56s. Same family of issue (no duration metadata).", "selector": "[data-testid^='rec-']", "priority": "LOW"},
+      {"component": "RecordingsPanel attempt labels", "issue": "For test2 participation #1 there are two recording groups with different attempt_ids (6b12b49c..., 6b12b542...) that are BOTH labelled 'AC_R1_1796312659 · Attempt #1'. attempt_number is probably missing or wrong for the retake, which is confusing for admins.", "selector": "[data-testid^='watch-both-']", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Candidate login card", "issues": ["blubridge-logo.webp is only 147x23 natural (924 bytes) but is rendered at h-8 (~204x32): it is upscaled ~1.4x and may look soft on HiDPI. Provide a 2x/3x asset or an SVG."]},
+      {"screen": "Admin modals", "issues": ["Modal has no Escape-to-close and its X button has no data-testid", "The New Campaign modal shows no slug field (only in Edit, by design via f.id &&); consider showing a read-only preview or a note", "Add Candidate 'Assigned Test Date' uses the native browser date picker (mm/dd/yyyy), not the shadcn calendar", "The Edit Campaign modal briefly shows '(unpublished round)' for selected rounds while 'Loading rounds…' is still in progress", "The campaign Job Role input in CampaignModal has no data-testid"]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "CRITICAL: fix SyncPlayer for Infinity-duration MediaRecorder webm. In onLoadedMetadata, run the 1e101 seek trick (or remux the webm server-side with duration/cues) before recompute(). Also make apply() and the slider work when the duration is not known yet.",
+    "Fix attempt_number labelling in RecordingsPanel for multiple attempts in the same participation",
+    "Optional: higher-resolution BluBridge logo, Escape-to-close plus a data-testid on the Modal close button, shadcn date picker"
+  ],
+  "critical_code_review_comments": [
+    "AssessmentsHub.js is 795 lines (>700); split SyncPlayer/RecordingsPanel/ResultsTab into separate modules",
+    "SyncPlayer tick(): when total=0, sRef keeps growing (the slider value went to 0.70 while max=0), so the UI clock drifts from the real media state",
+    "SyncPlayer fetches both full blobs before rendering, so large recordings (10MB+ camera) delay the UI; consider streaming URLs or range requests"
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "~88% (all mounting/structure/logo/regression checks pass; synchronized playback broken for real recordings)"},
+  "test_credentials": "Admin User / Admin User from /app/memory/test_credentials.md - works",
+  "seed_data_creation": "None. No data created or modified (only Edit modals were opened, never saved).",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Real recordings: campaign 6b124287ab536f71718c5f4e ('Test1') > Results > row test2@gmail.com #1 > View Full Result > watch-both-6b12b49cb7b9a7f179573b5e / watch-both-6b12b542b7b9a7f179573b69. Candidate Test1 (test11@gmail.com) also has real recordings. To check playback, read video.currentTime/paused via page.evaluate after clicking sync-play. sync-seek is a range input, so set its value via the native setter plus an 'input' event (page.fill fails). Modals do not close on Escape.",
+  "rca of the issue": "Repro: open the viewer on real media and click Play Both. Videos stay paused at 0 and the time shows 0:00/0:00. RCA: the WebM from MediaRecorder has no duration header, so HTMLVideoElement.duration is Infinity. SyncPlayer gates every action on isFinite(duration) (dur(), apply()), so total=0 and play/seek never reach the media elements. Mitigation was verified in-browser: forcing the duration with currentTime=1e101 then 'durationchange' gives finite durations, and playback then works in sync."
+}

@@ -620,6 +620,25 @@ function SyncPlayer({ group, fetchBlob, onDownload, onClose }) {
     const dur = (ref, off) => (ref.current && isFinite(ref.current.duration) ? off + ref.current.duration : 0);
     const recompute = () => setTotal(Math.max(dur(scrRef, offScr), dur(camRef, offCam), 0));
 
+    // Chrome MediaRecorder WebM has no Duration element -> video.duration === Infinity.
+    // Force the browser to compute it (seek to the end, wait for durationchange), then reset.
+    const primeDuration = (e) => {
+        const v = e.target;
+        if (v && (v.duration === Infinity || isNaN(v.duration))) {
+            const onDC = () => {
+                if (isFinite(v.duration)) {
+                    v.removeEventListener('durationchange', onDC);
+                    try { v.currentTime = 0; } catch {}
+                    recompute();
+                }
+            };
+            v.addEventListener('durationchange', onDC);
+            try { v.currentTime = 1e101; } catch {}
+        } else {
+            recompute();
+        }
+    };
+
     // drive both videos from one shared clock; nudge only on meaningful drift (no stutter)
     const apply = (s) => {
         [[scrRef, offScr, true], [camRef, offCam, false]].forEach(([ref, off, alwaysMute]) => {
@@ -670,13 +689,13 @@ function SyncPlayer({ group, fetchBlob, onDownload, onClose }) {
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="relative bg-black rounded overflow-hidden">
                                     <div className="absolute top-1 left-2 text-[10px] text-zinc-300 bg-black/50 px-1.5 rounded z-10">Screen</div>
-                                    {scrUrl ? <video ref={scrRef} src={scrUrl} onLoadedMetadata={recompute} muted playsInline className="w-full aspect-video bg-black" data-testid="sync-screen-video" />
+                                    {scrUrl ? <video ref={scrRef} src={scrUrl} onLoadedMetadata={primeDuration} muted playsInline className="w-full aspect-video bg-black" data-testid="sync-screen-video" />
                                         : <div className="w-full aspect-video flex items-center justify-center text-xs text-zinc-500">No screen recording</div>}
                                     {scrUrl && scrWaiting && <div className="absolute inset-0 flex items-center justify-center bg-black/70 text-[11px] text-zinc-300">Screen footage not available yet</div>}
                                 </div>
                                 <div className="relative bg-black rounded overflow-hidden">
                                     <div className="absolute top-1 left-2 text-[10px] text-zinc-300 bg-black/50 px-1.5 rounded z-10">Camera + Mic</div>
-                                    {camUrl ? <video ref={camRef} src={camUrl} onLoadedMetadata={recompute} playsInline className="w-full aspect-video bg-black" data-testid="sync-camera-video" />
+                                    {camUrl ? <video ref={camRef} src={camUrl} onLoadedMetadata={primeDuration} playsInline className="w-full aspect-video bg-black" data-testid="sync-camera-video" />
                                         : <div className="w-full aspect-video flex items-center justify-center text-xs text-zinc-500">No camera recording</div>}
                                     {camUrl && camWaiting && <div className="absolute inset-0 flex items-center justify-center bg-black/70 text-[11px] text-zinc-300">Camera footage not available yet</div>}
                                 </div>
