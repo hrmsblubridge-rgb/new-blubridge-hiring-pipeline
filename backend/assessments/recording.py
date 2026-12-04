@@ -93,6 +93,14 @@ class _R2:
             return
         self.client().delete_object(Bucket=self.bucket, Key=key)
 
+    def get_bytes(self, key: str) -> Optional[bytes]:
+        if self.mock and not self.configured:
+            return self._mem.get(key)
+        try:
+            return self.client().get_object(Bucket=self.bucket, Key=key)["Body"].read()
+        except Exception:
+            return None
+
 
 R2 = _R2()
 
@@ -218,7 +226,7 @@ async def rec_chunk(sid: str, request: Request,
                                            "candidate_id": candid})
     if not rec:
         raise HTTPException(404, "Recording session not found")
-    if rec["status"] in ("ABANDONED", "EXPIRED", "DELETED"):
+    if rec["status"] in ("ABANDONED", "EXPIRED", "DELETED", "COMPLETE", "PARTIAL"):
         raise HTTPException(409, "Recording session is closed")
     data = await file.read()
     if any(ch.get("seq") == seq for ch in rec.get("chunks", [])):
@@ -237,6 +245,88 @@ async def rec_chunk(sid: str, request: Request,
     return {"ok": True, "seq": seq, "bytes": len(data)}
 
 
+def _duration_ms(rec: Dict[str, Any]) -> int:
+    start = C.parse_dt(rec.get("capture_start"))
+    chunks = rec.get("chunks", [])
+    end = C.parse_dt(chunks[-1]["at"]) if chunks and chunks[-1].get("at") else C.now_utc()
+    if not start:
+        return 0
+    return max(0, int((end - start).total_seconds() * 1000))
+
+
+def _verify_and_status(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify each stored chunk actually exists in R2 and derive a truthful status.
+    COMPLETE only when every recorded segment is confirmed present; PARTIAL when some
+    (but not all) are present; FAILED when nothing verifiable or upload previously failed."""
+    chunks = rec.get("chunks", [])
+    verified, vbytes = 0, 0
+    for ch in chunks:
+        h = R2.head(ch["key"])
+        if h:
+            verified += 1
+            vbytes += (h.get("size") or ch.get("bytes") or 0)
+    if not chunks:
+        status = "PARTIAL"
+    elif rec.get("status") == "FAILED" and verified == 0:
+        status = "FAILED"
+    elif verified == len(chunks):
+        status = "COMPLETE"
+    elif verified > 0:
+        status = "PARTIAL"
+    else:
+        status = "FAILED"
+    return {"status": status, "verified_chunks": verified, "size_bytes": vbytes,
+            "duration_ms": _duration_ms(rec)}
+
+
+async def _finalize_one(db, rec: Dict[str, Any], reason: str = "finalized"):
+    v = _verify_and_status(rec)
+    await db.at_recordings.update_one({"_id": rec["_id"]}, {"$set": {
+        "status": v["status"], "verified_chunks": v["verified_chunks"],
+        "size_bytes": v["size_bytes"], "duration_ms": v["duration_ms"],
+        "capture_end": rec.get("capture_end") or C.now_utc(), "upload_end": C.now_utc(),
+        "finalize_reason": reason, "updated_at": C.now_utc()}})
+    return v["status"]
+
+
+STALE_MINUTES = int(os.environ.get("RECORDING_STALE_MINUTES", "15"))
+
+
+async def reconcile_recordings(db, campaign_id: Optional[str] = None,
+                               candidate_id: Optional[str] = None) -> int:
+    """Close out sessions stuck in an open state so a finished attempt never stays in
+    RECORDING. Called lazily when admins view recordings and from the reconcile endpoint.
+    - linked attempt is terminal or past deadline  -> finalize (verified COMPLETE/PARTIAL/FAILED)
+    - pre-test session with no attempt, idle > STALE_MINUTES -> ABANDONED
+    Never fabricates COMPLETE: status always reflects chunks actually stored in R2."""
+    q: Dict[str, Any] = {"status": {"$in": ["READY", "RECORDING", "UPLOADING"]}}
+    if campaign_id:
+        q["campaign_id"] = campaign_id
+    if candidate_id:
+        q["candidate_id"] = candidate_id
+    open_recs = await db.at_recordings.find(q).to_list(2000)
+    changed = 0
+    cutoff = C.now_utc() - timedelta(minutes=STALE_MINUTES)
+    for rec in open_recs:
+        aid = rec.get("attempt_id")
+        if aid:
+            att = await db.at_attempts.find_one({"_id": C.oid(aid)})
+            terminal = bool(att and att.get("status") in C.TERMINAL)
+            deadline = C.parse_dt(att.get("deadline_at")) if att else None
+            expired = bool(deadline and C.now_utc() >= deadline)
+            if att is None or terminal or expired:
+                await _finalize_one(db, rec, reason="reconciled_attempt_ended")
+                changed += 1
+        else:
+            upd = C.parse_dt(rec.get("updated_at"))
+            if upd and upd < cutoff:
+                await db.at_recordings.update_one({"_id": rec["_id"]}, {"$set": {
+                    "status": "ABANDONED", "capture_end": C.now_utc(),
+                    "finalize_reason": "reconciled_stale_pretest", "updated_at": C.now_utc()}})
+                changed += 1
+    return changed
+
+
 @candidate_router.post("/candidate/recording/{sid}/finalize")
 async def rec_finalize(sid: str, request: Request):
     db, cand, camp = await _load_ctx(request)
@@ -245,13 +335,9 @@ async def rec_finalize(sid: str, request: Request):
     if not recs:
         raise HTTPException(404, "Recording session not found")
     for rec in recs:
-        has_chunks = bool(rec.get("chunks"))
-        status = "COMPLETE" if has_chunks else "PARTIAL"
-        if rec["status"] == "FAILED":
-            status = "FAILED"
-        await db.at_recordings.update_one({"_id": rec["_id"]},
-            {"$set": {"status": status, "capture_end": C.now_utc(), "upload_end": C.now_utc(),
-                      "updated_at": C.now_utc()}})
+        if rec["status"] in ("ABANDONED", "EXPIRED", "DELETED"):
+            continue
+        await _finalize_one(db, rec, reason="candidate_finalize")
     return {"ok": True}
 
 
@@ -288,6 +374,9 @@ def _rec_out(r: Dict[str, Any]) -> Dict[str, Any]:
         "attempt_id": r.get("attempt_id"), "attempt_number": r.get("attempt_number"),
         "mime_type": r.get("mime_type"), "size_bytes": r.get("size_bytes"),
         "chunks": len(r.get("chunks", [])),
+        "verified_chunks": r.get("verified_chunks"),
+        "duration_ms": r.get("duration_ms"),
+        "finalize_reason": r.get("finalize_reason"),
         "capture_start": C.to_ist(C.parse_dt(r.get("capture_start"))) if r.get("capture_start") else None,
         "capture_end": C.to_ist(C.parse_dt(r.get("capture_end"))) if r.get("capture_end") else None,
         "retention_deadline": r.get("retention_deadline"), "failure_reason": r.get("failure_reason"),
@@ -300,6 +389,7 @@ async def admin_recordings(cid: str, request: Request,
                            candidate_id: str = Query(...), participation_number: int = Query(1)):
     await C.require_admin(request)
     db = C.get_db()
+    await reconcile_recordings(db, campaign_id=cid, candidate_id=candidate_id)
     recs = await db.at_recordings.find(
         {"campaign_id": cid, "candidate_id": candidate_id,
          "participation_number": participation_number}).to_list(1000)
@@ -358,7 +448,56 @@ async def admin_download(rid: str, request: Request):
     return {"segment_urls": urls, "expires_in": 600}
 
 
+async def _stream_assembled(rid: str, request: Request, action: str, disposition: str):
+    import asyncio
+    from fastapi import Response
+    admin = await C.require_admin(request)
+    db = C.get_db()
+    rec = await db.at_recordings.find_one({"_id": C.oid(rid)})
+    if not rec:
+        raise HTTPException(404, "Recording not found")
+    if rec.get("status") in ("DELETED", "EXPIRED") or not rec.get("chunks"):
+        raise HTTPException(410, "Recording is no longer available")
+    if not R2.storage_ready():
+        raise HTTPException(503, "Recording storage unavailable")
+    await _audit_playback(admin, rec, action)
+    chunks = sorted(rec["chunks"], key=lambda c: c["seq"])
+
+    def _assemble():
+        buf = io.BytesIO()
+        for ch in chunks:
+            b = R2.get_bytes(ch["key"])
+            if b:
+                buf.write(b)
+        return buf.getvalue()
+
+    data = await asyncio.to_thread(_assemble)
+    fname = f'{rec.get("recording_type")}_{rec.get("attempt_id") or rec.get("session_id")}.webm'
+    return Response(content=data, media_type=rec.get("mime_type") or "video/webm",
+                    headers={"Content-Disposition": f'{disposition}; filename="{fname}"',
+                             "Cache-Control": "no-store"})
+
+
+@admin_router.get("/recordings/{rid}/stream")
+async def admin_stream(rid: str, request: Request):
+    """Assemble all stored WebM segments (in order) into one playable stream for admin
+    playback — a single presigned segment URL only plays the first fragment."""
+    return await _stream_assembled(rid, request, "play", "inline")
+
+
+@admin_router.get("/recordings/{rid}/file")
+async def admin_file(rid: str, request: Request):
+    return await _stream_assembled(rid, request, "download", "attachment")
+
+
 @admin_router.get("/recordings/status")
 async def admin_recording_status(request: Request):
     await C.require_admin(request)
     return recording_status()
+
+
+@admin_router.post("/recordings/reconcile")
+async def admin_reconcile(request: Request, cid: str = Query(None)):
+    await C.require_admin(request)
+    n = await reconcile_recordings(C.get_db(), campaign_id=cid)
+    return {"ok": True, "reconciled": n}

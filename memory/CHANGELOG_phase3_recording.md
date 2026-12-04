@@ -59,3 +59,44 @@ Feature is FAIL-CLOSED: `RECORDING_ENABLED` default **false**; left false after 
 - Deployment sequence: provision prod bucket → set prod secrets → deploy with RECORDING_ENABLED=false → smoke-test
   admin status → enable for a controlled pilot campaign → monitor → broaden. Rollback: set RECORDING_ENABLED=false
   (candidates proceed without recording gate; no data loss; existing recordings remain viewable).
+
+## 2026-12-04 — Recording lifecycle bug fix (early-stop + stuck RECORDING)
+
+Root cause
+- Problem 1 (capture stops at instructions, test period missing, status COMPLETE): recording was
+  only ever finalized from the Result screen's "Continue" button, and nothing protected against a
+  MediaRecorder stopping mid-session. If the recorder stopped, capture ended silently and the later
+  finalize still marked COMPLETE because some chunks existed — so the test interval was missing.
+- Problem 2 (stuck in RECORDING): finalize only ran on that same "Continue" click; closing the tab
+  left the backend session unfinalized forever and the admin panel showed that stale status.
+
+Fixes — frontend (CandidateTest.js)
+- One recording controller in the top-level component survives every phase change; recorders/streams
+  held in a ref, never torn down on unmount/route change.
+- Auto-heal: MediaRecorder.onstop re-creates the recorder if the session is live and tracks are live.
+- Finalize moved to the authorized attempt-end (manual submit / timer expiry / inactivity / server-
+  detected) in TestScreen.finalize; flushes final chunk (requestData) and awaits in-flight uploads
+  before /finalize; idempotent.
+
+Fixes — backend (recording.py)
+- Verified finalize (_verify_and_status): HEADs every chunk in R2; COMPLETE only if all present,
+  PARTIAL if some, FAILED if none/error; stores duration_ms + verified_chunks; never fabricates.
+- reconcile_recordings(): closes sessions whose attempt is terminal/past deadline (verified finalize)
+  or idle pre-test > RECORDING_STALE_MINUTES (default 15 → ABANDONED). Runs on admin recordings load;
+  also POST /admin/recordings/reconcile.
+- Anti-resurrection: chunk endpoint treats COMPLETE/PARTIAL as closed (409).
+- Assembled playback: GET /admin/recordings/{id}/stream (inline) + /file (attachment) concatenate all
+  WebM segments in order into one playable stream; audited; candidate tokens blocked.
+
+Fixes — admin UI (AssessmentsHub RecordingsPanel)
+- In-page player streams the whole assembled recording via backend proxy (cookie auth, no R2 CORS);
+  shows real duration + verified/total segments, PARTIAL state, Play+Download for COMPLETE/PARTIAL,
+  Refresh button.
+
+Tests — test_assessments_recording.py: 35/35 on REAL dev R2 (adds reconcile-closes-finished-attempt,
+reason+duration+verified, late-chunk 409, assembled stream order, file attachment, audit, candidate
+blocked). Regressions flag-OFF: seq 34/34, stage1 17/17. RECORDING_ENABLED restored false in .env and
+the tmpfs snapshot.
+
+NOT verified (needs human): real interactive Chrome permission prompts and onstop auto-restart in a
+real browser; media visibly spanning form→test — the automated harness cannot grant capture prompts.

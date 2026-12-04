@@ -576,32 +576,60 @@ function FullResult({ cid, row, onClose }) {
 
 function RecordingsPanel({ cid, candidateId, participationNumber }) {
     const [data, setData] = useState(null);
-    useEffect(() => { ax.get(`/campaigns/${cid}/recordings`, { params: { candidate_id: candidateId, participation_number: participationNumber } }).then(r => setData(r.data)).catch(() => setData({ attempts: [], incidents: [] })); }, [cid, candidateId, participationNumber]);
-    const play = async (rid) => {
-        try { const r = await ax.get(`/recordings/${rid}/playback-url`); const urls = r.data.segment_urls || []; if (!urls.length) { toast.error('No recording available'); return; } window.open(urls[0], '_blank'); if (urls.length > 1) toast.message(`${urls.length} segments — opened the first; use Download for all.`); }
-        catch (e) { err(e, 'Recording unavailable'); }
+    const [player, setPlayer] = useState(null);   // { url, title }
+    const [busy, setBusy] = useState(false);
+    const load = useCallback(() => ax.get(`/campaigns/${cid}/recordings`, { params: { candidate_id: candidateId, participation_number: participationNumber } }).then(r => setData(r.data)).catch(() => setData({ attempts: [], incidents: [] })), [cid, candidateId, participationNumber]);
+    useEffect(() => { load(); }, [load]);
+
+    const fetchBlob = async (rid, action) => {
+        const ep = action === 'download' ? 'file' : 'stream';
+        const resp = await fetch(`${API}/api/assess/admin/recordings/${rid}/${ep}`, { credentials: 'include' });
+        if (!resp.ok) throw new Error(String(resp.status));
+        return await resp.blob();
     };
-    const download = async (rid) => { try { const r = await ax.get(`/recordings/${rid}/download`); (r.data.segment_urls || []).forEach(u => window.open(u, '_blank')); } catch (e) { err(e, 'Unavailable'); } };
+    const play = async (rid, title) => {
+        setBusy(true);
+        try { const b = await fetchBlob(rid, 'play'); setPlayer({ url: URL.createObjectURL(b), title }); }
+        catch (e) { toast.error(e.message === '410' ? 'Recording no longer available' : 'Recording unavailable'); }
+        finally { setBusy(false); }
+    };
+    const download = async (rid, title) => {
+        setBusy(true);
+        try { const b = await fetchBlob(rid, 'download'); const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = `${title}.webm`; document.body.appendChild(a); a.click(); a.remove(); }
+        catch (e) { toast.error('Download unavailable'); }
+        finally { setBusy(false); }
+    };
     if (!data) return <div className="mt-4 text-xs text-zinc-500" data-testid="recordings-loading">Loading recordings…</div>;
-    if (!data.attempts.length) return <div className="mt-4 text-xs text-zinc-500" data-testid="recordings-empty">No recordings for this participation.</div>;
-    const Rec = ({ r }) => !r ? <span className="text-zinc-600 text-xs">—</span> : (
+    const fmtDur = (ms) => { if (!ms) return '—'; const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`; };
+    const Rec = ({ r, title }) => !r ? <span className="text-zinc-600 text-xs">—</span> : (
         <div className="text-xs" data-testid={`rec-${r.id}`}>
-            <span className={`font-medium ${r.status === 'COMPLETE' ? 'text-emerald-400' : r.status === 'FAILED' ? 'text-rose-400' : 'text-amber-400'}`}>{r.status}</span>
-            <span className="text-zinc-500"> · {(r.size_bytes / 1024 / 1024).toFixed(2)}MB · {r.chunks} seg{r.audio_present ? ' · 🎤 audio' : ''}</span>
-            {r.status === 'COMPLETE' && <span className="ml-2"><button onClick={() => play(r.id)} data-testid={`play-${r.id}`} className="text-indigo-400 mr-2">Play</button><button onClick={() => download(r.id)} data-testid={`download-${r.id}`} className="text-indigo-400">Download</button></span>}
+            <span className={`font-medium ${r.status === 'COMPLETE' ? 'text-emerald-400' : r.status === 'FAILED' ? 'text-rose-400' : r.status === 'PARTIAL' ? 'text-amber-400' : 'text-sky-400'}`} data-testid={`rec-status-${r.id}`}>{r.status}</span>
+            <span className="text-zinc-500"> · {fmtDur(r.duration_ms)} · {(r.size_bytes / 1024 / 1024).toFixed(2)}MB · {(r.verified_chunks ?? r.chunks)}/{r.chunks} seg{r.audio_present ? ' · 🎤 audio' : ''}</span>
+            {(r.chunks > 0 && (r.status === 'COMPLETE' || r.status === 'PARTIAL')) && <span className="ml-2"><button onClick={() => play(r.id, title)} disabled={busy} data-testid={`play-${r.id}`} className="text-indigo-400 mr-2 disabled:opacity-40">Play</button><button onClick={() => download(r.id, title)} disabled={busy} data-testid={`download-${r.id}`} className="text-indigo-400 disabled:opacity-40">Download</button></span>}
+            {r.status === 'PARTIAL' && <span className="text-amber-500 ml-1" title="Some segments are missing">(partial)</span>}
             {r.retention_deadline && <span className="text-zinc-600 ml-2">exp {String(r.retention_deadline).slice(0, 10)}</span>}
         </div>
     );
     return (<div className="mt-5 border-t border-zinc-800 pt-4" data-testid="recordings-panel">
-        <h3 className="text-sm font-semibold text-zinc-200 mb-2">Recordings</h3>
+        <div className="flex items-center justify-between mb-2">
+            <h3 className="text-sm font-semibold text-zinc-200">Recordings</h3>
+            <button onClick={load} data-testid="recordings-refresh" className="text-[11px] text-zinc-400 hover:text-zinc-200">Refresh</button>
+        </div>
+        {!data.attempts.length && <div className="text-xs text-zinc-500" data-testid="recordings-empty">No recordings for this participation.</div>}
         {data.attempts.map((at, i) => (<div key={i} className="bg-zinc-900 border border-zinc-800 rounded p-2.5 mb-2">
             <div className="text-xs text-zinc-400 mb-1">{at.attempt_id ? `Attempt #${at.attempt_number || 1}` : 'Pre-test session'}</div>
             <div className="grid grid-cols-2 gap-3">
-                <div><div className="text-[11px] text-zinc-500 mb-0.5">Screen</div><Rec r={at.recordings.screen} /></div>
-                <div><div className="text-[11px] text-zinc-500 mb-0.5">Camera + Microphone</div><Rec r={at.recordings.camera} /></div>
+                <div><div className="text-[11px] text-zinc-500 mb-0.5">Screen</div><Rec r={at.recordings.screen} title={`screen_attempt${at.attempt_number || 1}`} /></div>
+                <div><div className="text-[11px] text-zinc-500 mb-0.5">Camera + Microphone</div><Rec r={at.recordings.camera} title={`camera_attempt${at.attempt_number || 1}`} /></div>
             </div>
         </div>))}
         {data.incidents.length > 0 && <div className="text-[11px] text-amber-300" data-testid="rec-incidents">Capture incidents: {data.incidents.map((i, k) => `${i.track}${i.recovered ? ' (recovered)' : ''}`).join(', ')}</div>}
+        {player && <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6" data-testid="rec-player" onClick={() => { URL.revokeObjectURL(player.url); setPlayer(null); }}>
+            <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 max-w-3xl w-full" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-2"><span className="text-xs text-zinc-400">{player.title}</span><button onClick={() => { URL.revokeObjectURL(player.url); setPlayer(null); }} data-testid="rec-player-close" className="text-zinc-400 hover:text-zinc-200 text-sm">Close</button></div>
+                <video src={player.url} controls autoPlay className="w-full rounded" data-testid="rec-player-video" />
+            </div>
+        </div>}
     </div>);
 }
 

@@ -109,5 +109,46 @@ ab = db.at_recordings.find_one({"session_id": sess2["session_id"], "recording_ty
 ck("abandon marks session ABANDONED, no attempt", ab["status"] == "ABANDONED" and ab.get("attempt_id") is None)
 ck("abandon did not consume an attempt", db.at_attempts.count_documents({"candidate_id": c2["id"]}) == 0)
 
+# ── reconciliation: a finished attempt whose recording was never finalized (closed tab/crash) ──
+t3mail = f"rec3_{st}@t.dev"
+c3 = a("post", f"/campaigns/{cid}/candidates", json={"name": "Rec Cand3", "email": t3mail, "phone": PH(3), "test_date": TODAY,
+                                                     "use_phone_as_password": False, "password": "Test@12345"}).json()
+t3 = login(cid, t3mail, "Test@12345")
+cq("post", "/candidate/recording/consent", t3, json={"version": "rec-consent-v1"})
+sess3 = cq("post", "/candidate/recording/session", t3, json={"round_id": r1, "consent_version": "rec-consent-v1", "screen": True, "camera": True, "microphone": True}).json()
+sid3 = sess3["session_id"]
+for seq, blob in ((0, b"AAAA"), (1, b"BBBB")):
+    cq("post", f"/candidate/recording/{sid3}/chunk", t3, data={"recording_type": "screen", "seq": seq}, files={"file": (f"s{seq}.webm", blob, "video/webm")})
+cq("post", f"/candidate/recording/{sid3}/chunk", t3, data={"recording_type": "camera", "seq": 0}, files={"file": ("c0.webm", b"CAM0", "video/webm")})
+cq("post", "/candidate/form", t3, json={"responses": {"full_name": "Rec3"}})
+s3 = cq("post", f"/candidate/rounds/{r1}/start", t3).json()
+cq("post", f"/candidate/attempts/{s3['id']}/answer", t3, json={"q_id": s3["questions"][0]["q_id"], "selected_option_id": "a"})
+cq("post", f"/candidate/attempts/{s3['id']}/submit", t3)
+# candidate NEVER calls finalize here (simulates a closed tab / crash)
+stuck = db.at_recordings.find_one({"session_id": sid3, "recording_type": "screen"})
+ck("pre-reconcile recording still open", stuck["status"] in ("RECORDING", "UPLOADING"), stuck["status"])
+pnum3 = (db.at_participations.find_one({"campaign_id": cid, "candidate_id": c3["id"]}) or {}).get("participation_number", 1)
+a("get", f"/campaigns/{cid}/recordings", params={"candidate_id": c3["id"], "participation_number": pnum3})  # triggers reconcile
+rec3 = db.at_recordings.find_one({"session_id": sid3, "recording_type": "screen"})
+ck("reconcile closes finished attempt (never stuck in RECORDING)", rec3["status"] == "COMPLETE", rec3["status"])
+ck("reconcile reason recorded", rec3.get("finalize_reason") == "reconciled_attempt_ended", str(rec3.get("finalize_reason")))
+ck("duration + verified segments recorded", rec3.get("duration_ms") is not None and rec3.get("verified_chunks") == 2, str(rec3.get("verified_chunks")))
+
+# ── anti-resurrection: a late chunk cannot revive a finalized recording ──
+late = cq("post", f"/candidate/recording/{sid3}/chunk", t3, data={"recording_type": "screen", "seq": 9}, files={"file": ("late.webm", b"LATE", "video/webm")})
+ck("late chunk rejected after finalize (409)", late.status_code == 409, late.text[:80])
+ck("late chunk did not change segment count", db.at_recordings.find_one({"session_id": sid3, "recording_type": "screen"})["status"] == "COMPLETE")
+
+# ── assembled playback streams the WHOLE recording (all segments, in order) ──
+sc3 = db.at_recordings.find_one({"session_id": sid3, "recording_type": "screen"})
+stream = a("get", f"/recordings/{sc3['_id']}/stream")
+ck("admin stream concatenates all segments in order", stream.status_code == 200 and stream.content == b"AAAABBBB" and "video/webm" in stream.headers.get("content-type", ""), f"{stream.status_code}:{stream.content[:16]}")
+filedl = a("get", f"/recordings/{sc3['_id']}/file")
+ck("admin file download is an attachment", filedl.status_code == 200 and "attachment" in filedl.headers.get("content-disposition", "") and filedl.content == b"AAAABBBB", filedl.headers.get("content-disposition", ""))
+ck("stream + file playback audited", db.at_recording_access_log.count_documents({"recording_id": str(sc3['_id']), "action": {"$in": ["play", "download"]}}) >= 2)
+# candidate cannot reach the assembled stream either
+ck("candidate blocked from admin stream", cq("get", f"/admin/recordings/{sc3['_id']}/stream", t3).status_code in (401, 403))
+
+
 print(f"\n==== {len(PASS)} passed, {len(FAIL)} failed ====")
 sys.exit(1 if FAIL else 0)

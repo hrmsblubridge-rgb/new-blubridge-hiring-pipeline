@@ -8,18 +8,64 @@ const API = process.env.REACT_APP_BACKEND_URL;
 const imgSrc = (u) => (!u ? '' : (u.startsWith('http') || u.startsWith('data:') ? u : `${API}${u}`));
 const CONSENT_VERSION = 'rec-consent-v1';
 
-// Shared recording controller: created once per login, keeps streams/recorders alive
-// across phase changes, uploads chunks during the whole session, stops at the end.
+// Shared recording controller: created once per login in the top-level component so it
+// survives every phase change (form/instructions/test/result). It keeps the streams and
+// recorders alive, re-creates a recorder if it stops unexpectedly mid-session, flushes the
+// final chunk, and only finalizes on an authorized lifecycle event (attempt end).
 function useRecordingController(cax) {
-    const ref = useRef({ active: false, sid: null, streams: [], recorders: [], seqs: { screen: 0, camera: 0 } });
+    const ref = useRef({ active: false, sid: null, tracks: [], recorders: [], seqs: {}, pending: [], finalizing: false });
+
+    const mimeFor = () => (MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus') ? 'video/webm;codecs=vp9,opus'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus') ? 'video/webm;codecs=vp8,opus' : 'video/webm');
+
+    const startRecorder = useCallback((stream, rtype) => {
+        const s = ref.current;
+        const mr = new MediaRecorder(stream, { mimeType: mimeFor() });
+        mr.ondataavailable = (e) => {
+            if (!e.data || !e.data.size) return;
+            const seq = s.seqs[rtype]++;
+            const fd = new FormData();
+            fd.append('recording_type', rtype); fd.append('seq', seq);
+            fd.append('file', e.data, `${rtype}_${seq}.webm`);
+            s.pending.push(cax('post', `/candidate/recording/${s.sid}/chunk`, fd).catch(() => {}));
+        };
+        mr.onstop = () => {
+            // auto-heal: if the session is still live and this was not an intentional stop,
+            // immediately resume capture so navigating between screens never ends recording.
+            if (s.finalizing || !s.active) return;
+            if (stream.getTracks().some(t => t.readyState === 'live')) {
+                try { const nm = startRecorder(stream, rtype); s.recorders = s.recorders.map(r => r.rtype === rtype ? nm : r); } catch {}
+            }
+        };
+        mr.onerror = () => { try { if (mr.state !== 'inactive') mr.stop(); } catch {} };
+        mr.start(5000);
+        return { mr, rtype, stream };
+    }, [cax]);
+
+    const begin = useCallback((sid, pairs) => {
+        const s = ref.current;
+        s.active = true; s.sid = sid; s.finalizing = false; s.pending = [];
+        s.seqs = {}; pairs.forEach(p => { s.seqs[p.rtype] = 0; });
+        s.tracks = pairs.flatMap(p => p.stream.getTracks());
+        s.recorders = pairs.map(p => startRecorder(p.stream, p.rtype));
+    }, [startRecorder]);
+
     const stop = useCallback(async (abandon) => {
         const s = ref.current;
-        s.recorders.forEach(r => { try { r.stop(); } catch {} });
-        s.streams.forEach(st => st.getTracks().forEach(t => t.stop()));
-        if (s.sid) { try { await cax('post', `/candidate/recording/${s.sid}/${abandon ? 'abandon' : 'finalize'}`); } catch {} }
-        ref.current = { active: false, sid: null, streams: [], recorders: [], seqs: { screen: 0, camera: 0 } };
+        if (s.finalizing || (!s.active && !s.sid)) return;   // idempotent across submit + result-continue
+        s.finalizing = true; s.active = false;
+        const sid = s.sid;
+        s.recorders.forEach(r => { try { if (r.mr.state === 'recording') r.mr.requestData(); } catch {} });
+        await new Promise(res => setTimeout(res, 350));       // let the flushed chunk reach the queue
+        await Promise.allSettled(s.pending);                  // ensure final chunks are uploaded first
+        s.recorders.forEach(r => { try { if (r.mr.state !== 'inactive') r.mr.stop(); } catch {} });
+        s.tracks.forEach(t => { try { t.stop(); } catch {} });
+        if (sid && !abandon) { try { await cax('post', `/candidate/recording/${sid}/finalize`); } catch {} }
+        if (sid && abandon) { try { await cax('post', `/candidate/recording/${sid}/abandon`); } catch {} }
+        ref.current = { active: false, sid: null, tracks: [], recorders: [], seqs: {}, pending: [], finalizing: false };
     }, [cax]);
-    return { ref, stop };
+
+    return { ref, begin, stop };
 }
 
 export default function CandidateTest() {
@@ -84,7 +130,7 @@ export default function CandidateTest() {
                     onResume={(r) => resumeRound(r)} />}
                 {phase === 'form' && <FormScreen fields={st?.form_fields || []} cax={cax} onDone={async () => { await loadState(); setPhase('flow'); }} />}
                 {phase === 'instructions' && pendingRound && <Instructions round={pendingRound} onBegin={() => beginRound(pendingRound)} onBack={async () => { await loadState(); setPhase('flow'); }} />}
-                {phase === 'test' && attempt && <TestScreen attempt={attempt} cax={cax} onFinished={(res) => { setResult(res); setPhase('result'); }} />}
+                {phase === 'test' && attempt && <TestScreen attempt={attempt} cax={cax} rec={rec} recEnabled={recCfg.enabled} onFinished={(res) => { setResult(res); setPhase('result'); }} />}
                 {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { if (recCfg.enabled) { await rec.stop(false); setRecReady(false); } await loadState(); setPhase('flow'); }} />}
             </main>
         </div>
@@ -325,7 +371,7 @@ function Instructions({ round, onBegin, onBack }) {
 }
 
 // ─────────────────────── Test ───────────────────────
-function TestScreen({ attempt, cax, onFinished }) {
+function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
     const [questions] = useState(attempt.questions);
     const [answers, setAnswers] = useState(() => {
         const m = {}; attempt.questions.forEach(q => { if (q.answer) m[q.q_id] = q.answer; }); return m;
@@ -342,10 +388,14 @@ function TestScreen({ attempt, cax, onFinished }) {
 
     const finalize = useCallback(async (res) => {
         if (finishedRef.current) return; finishedRef.current = true;
+        // authorized lifecycle end (manual submit / timeout / inactivity / server-detected):
+        // stop & finalize the recording here so capture spans form→instructions→test→submit
+        // and never remains stuck in RECORDING.
+        if (recEnabled && rec) { try { await rec.stop(false); } catch {} }
         // enrich with next-round info + configured message
         try { const rr = await cax('get', `/candidate/rounds/${roundId}/result`); onFinished({ ...res, ...rr.data }); }
         catch { onFinished(res); }
-    }, [onFinished, cax, roundId]);
+    }, [onFinished, cax, roundId, rec, recEnabled]);
 
     const loadResultAndFinish = useCallback(async () => {
         try { await cax('post', `/candidate/attempts/${aid}/submit`); } catch {}
@@ -511,22 +561,6 @@ function RecordingGate({ roundId, rec, cax, onReady }) {
     const [perm, setPerm] = useState({ screen: null, camera: null, microphone: null });
     const [err, setErr] = useState('');
 
-    const uploadLoop = (sid, stream, rtype) => {
-        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus') ? 'video/webm;codecs=vp9,opus'
-            : (MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus') ? 'video/webm;codecs=vp8,opus' : 'video/webm');
-        const mr = new MediaRecorder(stream, { mimeType: mime });
-        mr.ondataavailable = async (e) => {
-            if (!e.data || !e.data.size) return;
-            const seq = rec.ref.current.seqs[rtype]++;
-            const fd = new FormData();
-            fd.append('recording_type', rtype); fd.append('seq', seq);
-            fd.append('file', e.data, `${rtype}_${seq}.webm`);
-            try { await cax('post', `/candidate/recording/${sid}/chunk`, fd); } catch {}
-        };
-        mr.start(5000); // 5s chunks uploaded during the whole session
-        return { mr, mime };
-    };
-
     const allow = async () => {
         setErr(''); setBusy(true);
         let screenStream, camStream;
@@ -552,11 +586,7 @@ function RecordingGate({ roundId, rec, cax, onReady }) {
                 screen: true, camera: true, microphone: true, surface, mime_type: 'video/webm',
             });
             const sid = r.data.session_id;
-            rec.ref.current.active = true; rec.ref.current.sid = sid;
-            rec.ref.current.streams = [screenStream, camStream];
-            const s1 = uploadLoop(sid, screenStream, 'screen');
-            const s2 = uploadLoop(sid, camStream, 'camera');
-            rec.ref.current.recorders = [s1.mr, s2.mr];
+            rec.begin(sid, [{ stream: screenStream, rtype: 'screen' }, { stream: camStream, rtype: 'camera' }]);
             // if the candidate stops screen share mid-session, report interruption
             screenStream.getVideoTracks()[0].onended = () => { cax('post', `/candidate/recording/${sid}/interrupt?track=screen&recovered=false`).catch(() => {}); };
             toast.success('Recording started');
