@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 import jwt
 from bson import ObjectId
 from fastapi import HTTPException, Request
-from passlib.context import CryptContext
+import bcrypt
 
 log = logging.getLogger("assessments")
 
@@ -27,8 +27,6 @@ ASSESSMENTS_ENABLED = os.environ.get("ASSESSMENTS_ENABLED", "false").lower() == 
 _JWT_SECRET = os.environ.get("JWT_SECRET", "")
 _JWT_ALG = "HS256"
 _CAND_TOKEN_HOURS = 8
-
-pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # Module-level handles set by init_assessments()
 _db = None
@@ -235,12 +233,12 @@ async def require_candidate(request: Request) -> Dict[str, str]:
 
 
 def hash_password(pw: str) -> str:
-    return pwd_ctx.hash(pw)
+    return bcrypt.hashpw(pw.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(pw: str, hashed: str) -> bool:
     try:
-        return pwd_ctx.verify(pw, hashed)
+        return bcrypt.checkpw(pw.encode("utf-8")[:72], (hashed or "").encode("utf-8"))
     except Exception:
         return False
 
