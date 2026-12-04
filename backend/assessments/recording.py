@@ -379,6 +379,8 @@ def _rec_out(r: Dict[str, Any]) -> Dict[str, Any]:
         "finalize_reason": r.get("finalize_reason"),
         "capture_start": C.to_ist(C.parse_dt(r.get("capture_start"))) if r.get("capture_start") else None,
         "capture_end": C.to_ist(C.parse_dt(r.get("capture_end"))) if r.get("capture_end") else None,
+        "capture_start_ms": int(C.parse_dt(r.get("capture_start")).timestamp() * 1000) if r.get("capture_start") else None,
+        "capture_end_ms": int(C.parse_dt(r.get("capture_end")).timestamp() * 1000) if r.get("capture_end") else None,
         "retention_deadline": r.get("retention_deadline"), "failure_reason": r.get("failure_reason"),
         "deleted_at": r.get("deleted_at"),
     }

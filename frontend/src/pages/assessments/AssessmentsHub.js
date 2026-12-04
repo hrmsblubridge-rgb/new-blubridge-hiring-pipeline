@@ -581,9 +581,130 @@ function FullResult({ cid, row, onClose }) {
     </Modal>);
 }
 
+// ── Synchronized dual-video admin viewer (screen + camera/mic) ──
+function SyncPlayer({ group, fetchBlob, onDownload, onClose }) {
+    const scrRec = group.recordings.screen, camRec = group.recordings.camera;
+    const playable = (r) => r && r.chunks > 0 && (r.status === 'COMPLETE' || r.status === 'PARTIAL');
+    const scrOk = playable(scrRec), camOk = playable(camRec);
+    const [loading, setLoading] = useState(true);
+    const [err, setErr] = useState('');
+    const [scrUrl, setScrUrl] = useState(null);
+    const [camUrl, setCamUrl] = useState(null);
+    const [playing, setPlaying] = useState(false);
+    const [S, setSforUI] = useState(0);        // shared session-relative time (s)
+    const [total, setTotal] = useState(0);
+    const [vol, setVol] = useState(1);
+    const [muted, setMuted] = useState(false);
+    const scrRef = useRef(null), camRef = useRef(null), boxRef = useRef(null);
+    const sRef = useRef(0), lastTs = useRef(0), raf = useRef(0), playRef = useRef(false);
+
+    // session-relative offsets (s) from the earliest capture start
+    const starts = [scrOk && scrRec.capture_start_ms, camOk && camRec.capture_start_ms].filter(Boolean);
+    const sessionStart = starts.length ? Math.min(...starts) : 0;
+    const offScr = scrOk && scrRec.capture_start_ms ? (scrRec.capture_start_ms - sessionStart) / 1000 : 0;
+    const offCam = camOk && camRec.capture_start_ms ? (camRec.capture_start_ms - sessionStart) / 1000 : 0;
+
+    useEffect(() => {
+        let dead = false; const urls = [];
+        (async () => {
+            try {
+                if (scrOk) { const b = await fetchBlob(scrRec.id, 'play'); const u = URL.createObjectURL(b); urls.push(u); if (!dead) setScrUrl(u); }
+                if (camOk) { const b = await fetchBlob(camRec.id, 'play'); const u = URL.createObjectURL(b); urls.push(u); if (!dead) setCamUrl(u); }
+            } catch (e) { if (!dead) setErr('Could not load recording media.'); }
+            finally { if (!dead) setLoading(false); }
+        })();
+        return () => { dead = true; cancelAnimationFrame(raf.current); urls.forEach(u => URL.revokeObjectURL(u)); };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    const dur = (ref, off) => (ref.current && isFinite(ref.current.duration) ? off + ref.current.duration : 0);
+    const recompute = () => setTotal(Math.max(dur(scrRef, offScr), dur(camRef, offCam), 0));
+
+    // drive both videos from one shared clock; nudge only on meaningful drift (no stutter)
+    const apply = (s) => {
+        [[scrRef, offScr, true], [camRef, offCam, false]].forEach(([ref, off, alwaysMute]) => {
+            const v = ref.current; if (!v || !isFinite(v.duration)) return;
+            const t = s - off;
+            if (t < -0.05 || t > v.duration + 0.05) { if (!v.paused) v.pause(); }
+            else {
+                if (Math.abs(v.currentTime - t) > 0.3) { try { v.currentTime = Math.max(0, Math.min(t, v.duration)); } catch {} }
+                if (playRef.current && v.paused) { v.play().catch(() => {}); }
+            }
+            v.muted = alwaysMute ? true : muted;   // screen always muted; camera carries audio
+            if (!alwaysMute) v.volume = vol;
+        });
+    };
+    const tick = (ts) => {
+        if (playRef.current) {
+            if (!lastTs.current) lastTs.current = ts;
+            sRef.current = Math.min(sRef.current + (ts - lastTs.current) / 1000, total || sRef.current + 0.016);
+            lastTs.current = ts;
+            setSforUI(sRef.current); apply(sRef.current);
+            if (total && sRef.current >= total) { pauseBoth(); }
+        }
+        raf.current = requestAnimationFrame(tick);
+    };
+    useEffect(() => { raf.current = requestAnimationFrame(tick); return () => cancelAnimationFrame(raf.current); });
+
+    const playBoth = () => { if (!total) recompute(); lastTs.current = 0; playRef.current = true; setPlaying(true); apply(sRef.current); };
+    const pauseBoth = () => { playRef.current = false; setPlaying(false); [scrRef, camRef].forEach(r => r.current && r.current.pause()); };
+    const seek = (s) => { sRef.current = Math.max(0, Math.min(s, total)); lastTs.current = 0; setSforUI(sRef.current); apply(sRef.current); };
+    const restart = () => { seek(0); playBoth(); };
+    const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+    const fullscreen = () => { const el = boxRef.current; if (!document.fullscreenElement) el?.requestFullscreen?.(); else document.exitFullscreen?.(); };
+    const close = () => { pauseBoth(); cancelAnimationFrame(raf.current); onClose(); };
+
+    const scrWaiting = S < offScr - 0.05, camWaiting = S < offCam - 0.05;
+
+    return (
+        <div className="fixed inset-0 z-[70] bg-black/90 flex items-center justify-center p-4" data-testid="sync-player" onClick={close}>
+            <div ref={boxRef} className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 w-full max-w-6xl" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-3">
+                    <div className="text-sm font-semibold text-zinc-100">{group.round_name ? `${group.round_name} · ` : ''}Attempt #{group.attempt_number || 1} — Synchronized Recordings</div>
+                    <button onClick={close} data-testid="sync-close" className="text-zinc-400 hover:text-zinc-100 text-sm">✕ Close</button>
+                </div>
+                {loading ? <div className="py-20 text-center text-sm text-zinc-400" data-testid="sync-loading">Preparing synchronized playback…</div>
+                    : err ? <div className="py-20 text-center text-sm text-rose-400">{err}</div>
+                        : <>
+                            {(!scrOk || !camOk) && <div className="mb-2 text-[11px] text-amber-300" data-testid="sync-missing-notice">{!scrOk ? 'Screen recording unavailable — ' : ''}{!camOk ? 'Camera recording unavailable — ' : ''}showing the available recording only.</div>}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div className="relative bg-black rounded overflow-hidden">
+                                    <div className="absolute top-1 left-2 text-[10px] text-zinc-300 bg-black/50 px-1.5 rounded z-10">Screen</div>
+                                    {scrUrl ? <video ref={scrRef} src={scrUrl} onLoadedMetadata={recompute} muted playsInline className="w-full aspect-video bg-black" data-testid="sync-screen-video" />
+                                        : <div className="w-full aspect-video flex items-center justify-center text-xs text-zinc-500">No screen recording</div>}
+                                    {scrUrl && scrWaiting && <div className="absolute inset-0 flex items-center justify-center bg-black/70 text-[11px] text-zinc-300">Screen footage not available yet</div>}
+                                </div>
+                                <div className="relative bg-black rounded overflow-hidden">
+                                    <div className="absolute top-1 left-2 text-[10px] text-zinc-300 bg-black/50 px-1.5 rounded z-10">Camera + Mic</div>
+                                    {camUrl ? <video ref={camRef} src={camUrl} onLoadedMetadata={recompute} playsInline className="w-full aspect-video bg-black" data-testid="sync-camera-video" />
+                                        : <div className="w-full aspect-video flex items-center justify-center text-xs text-zinc-500">No camera recording</div>}
+                                    {camUrl && camWaiting && <div className="absolute inset-0 flex items-center justify-center bg-black/70 text-[11px] text-zinc-300">Camera footage not available yet</div>}
+                                </div>
+                            </div>
+                            <div className="mt-3 flex items-center gap-2 flex-wrap">
+                                {!playing ? <button onClick={playBoth} data-testid="sync-play" className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-medium">Play Both</button>
+                                    : <button onClick={pauseBoth} data-testid="sync-pause" className="px-4 py-1.5 bg-zinc-700 hover:bg-zinc-600 text-white rounded text-xs font-medium">Pause Both</button>}
+                                <button onClick={restart} data-testid="sync-restart" className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded text-xs">Restart</button>
+                                <span className="text-[11px] text-zinc-400 tabular-nums w-24 text-center">{fmt(S)} / {fmt(total)}</span>
+                                <input type="range" min={0} max={total || 0} step={0.1} value={S} onChange={e => seek(parseFloat(e.target.value))} data-testid="sync-seek" className="flex-1 min-w-[140px] accent-indigo-500" />
+                                <button onClick={() => setMuted(m => !m)} data-testid="sync-mute" className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded text-xs">{muted ? '🔇' : '🔊'}</button>
+                                <input type="range" min={0} max={1} step={0.05} value={vol} onChange={e => { setVol(parseFloat(e.target.value)); if (camRef.current) camRef.current.volume = parseFloat(e.target.value); }} data-testid="sync-volume" className="w-20 accent-indigo-500" />
+                                <button onClick={fullscreen} data-testid="sync-fullscreen" className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded text-xs">Fullscreen</button>
+                            </div>
+                            <div className="mt-2 flex gap-3 text-[11px]">
+                                {scrOk && <button onClick={() => onDownload(scrRec.id, `screen_attempt${group.attempt_number || 1}`)} className="text-indigo-400 hover:underline" data-testid="sync-dl-screen">Download Screen Recording</button>}
+                                {camOk && <button onClick={() => onDownload(camRec.id, `camera_attempt${group.attempt_number || 1}`)} className="text-indigo-400 hover:underline" data-testid="sync-dl-camera">Download Camera + Microphone Recording</button>}
+                            </div>
+                        </>}
+            </div>
+        </div>
+    );
+}
+
 function RecordingsPanel({ cid, candidateId, participationNumber }) {
     const [data, setData] = useState(null);
     const [player, setPlayer] = useState(null);   // { url, title }
+    const [sync, setSync] = useState(null);        // attempt group for the dual-video viewer
     const [busy, setBusy] = useState(false);
     const load = useCallback(() => ax.get(`/campaigns/${cid}/recordings`, { params: { candidate_id: candidateId, participation_number: participationNumber } }).then(r => setData(r.data)).catch(() => setData({ attempts: [], incidents: [] })), [cid, candidateId, participationNumber]);
     useEffect(() => { load(); }, [load]);
@@ -623,13 +744,21 @@ function RecordingsPanel({ cid, candidateId, participationNumber }) {
             <button onClick={load} data-testid="recordings-refresh" className="text-[11px] text-zinc-400 hover:text-zinc-200">Refresh</button>
         </div>
         {!data.attempts.length && <div className="text-xs text-zinc-500" data-testid="recordings-empty">No recordings for this participation.</div>}
-        {data.attempts.map((at, i) => (<div key={i} className="bg-zinc-900 border border-zinc-800 rounded p-2.5 mb-2">
-            <div className="text-xs text-zinc-400 mb-1">{at.round_name ? `${at.round_name} · ` : ''}{at.attempt_id ? `Attempt #${at.attempt_number || 1}` : 'Pre-test session'}</div>
-            <div className="grid grid-cols-2 gap-3">
-                <div><div className="text-[11px] text-zinc-500 mb-0.5">Screen</div><Rec r={at.recordings.screen} title={`screen_attempt${at.attempt_number || 1}`} /></div>
-                <div><div className="text-[11px] text-zinc-500 mb-0.5">Camera + Microphone</div><Rec r={at.recordings.camera} title={`camera_attempt${at.attempt_number || 1}`} /></div>
-            </div>
-        </div>))}
+        {data.attempts.map((at, i) => {
+            const scr = at.recordings.screen, cam = at.recordings.camera;
+            const playable = (r) => r && r.chunks > 0 && (r.status === 'COMPLETE' || r.status === 'PARTIAL');
+            const canWatch = playable(scr) || playable(cam);
+            return (<div key={i} className="bg-zinc-900 border border-zinc-800 rounded p-2.5 mb-2">
+                <div className="flex items-center justify-between mb-1.5">
+                    <div className="text-xs text-zinc-400">{at.round_name ? `${at.round_name} · ` : ''}{at.attempt_id ? `Attempt #${at.attempt_number || 1}` : 'Pre-test session'}</div>
+                    {canWatch && <button onClick={() => setSync(at)} data-testid={`watch-both-${at.attempt_id || i}`} className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-medium">▶ Watch Both Recordings</button>}
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                    <div><div className="text-[11px] text-zinc-500 mb-0.5">Screen</div><Rec r={scr} title={`screen_attempt${at.attempt_number || 1}`} /></div>
+                    <div><div className="text-[11px] text-zinc-500 mb-0.5">Camera + Microphone</div><Rec r={cam} title={`camera_attempt${at.attempt_number || 1}`} /></div>
+                </div>
+            </div>);
+        })}
         {data.incidents.length > 0 && <div className="text-[11px] text-amber-300" data-testid="rec-incidents">Capture incidents: {data.incidents.map((i, k) => `${i.track}${i.recovered ? ' (recovered)' : ''}`).join(', ')}</div>}
         {player && <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6" data-testid="rec-player" onClick={() => { URL.revokeObjectURL(player.url); setPlayer(null); }}>
             <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 max-w-3xl w-full" onClick={e => e.stopPropagation()}>
@@ -637,6 +766,7 @@ function RecordingsPanel({ cid, candidateId, participationNumber }) {
                 <video src={player.url} controls autoPlay className="w-full rounded" data-testid="rec-player-video" />
             </div>
         </div>}
+        {sync && <SyncPlayer group={sync} fetchBlob={fetchBlob} onDownload={download} onClose={() => setSync(null)} />}
     </div>);
 }
 

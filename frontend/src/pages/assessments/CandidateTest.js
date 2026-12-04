@@ -152,7 +152,7 @@ function Center({ children }) {
 function Header({ campaign, me, onLogout }) {
     return (
         <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center gap-3">
-            <img src="/blubridge-logo.png" alt="BluBridge Technologies" className="h-9 w-auto shrink-0" data-testid="brand-logo" />
+            <img src="/blubridge-logo.webp" alt="BluBridge Technologies" className="h-7 w-auto shrink-0" data-testid="brand-logo" />
             <div className="border-l border-slate-200 pl-3"><div className="font-semibold text-slate-800" data-testid="camp-name">{campaign?.name}</div>
                 <div className="text-xs text-slate-500">{campaign?.job_role}</div></div>
             {me && <div className="ml-auto flex items-center gap-4"><span className="text-sm text-slate-600" data-testid="cand-name">{me.candidate?.name}</span>
@@ -261,7 +261,7 @@ function LoginScreen({ campaign, campaignId, onLogin }) {
     return (
         <Center>
             <div className="bg-white border border-slate-200 rounded-2xl shadow-sm w-full max-w-sm p-8" data-testid="login-card">
-                <img src="/blubridge-logo.png" alt="BluBridge Technologies" className="h-10 w-auto mb-5" data-testid="login-logo" />
+                <img src="/blubridge-logo.webp" alt="BluBridge Technologies" className="h-8 w-auto mb-5" data-testid="login-logo" />
                 <h1 className="text-xl font-bold text-slate-800">{campaign?.name}</h1>
                 <p className="text-sm text-slate-500 mt-1 mb-6">Sign in to begin your assessment.</p>
                 <label className="block mb-4"><span className="text-xs font-medium text-slate-500 mb-1 block">Email</span>
