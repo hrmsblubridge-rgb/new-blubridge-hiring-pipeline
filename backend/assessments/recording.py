@@ -403,8 +403,16 @@ async def admin_recordings(cid: str, request: Request,
         if rid and rid not in rname:
             rd = await db.at_rounds.find_one({"_id": C.oid(rid)}) if rid else None
             rname[rid] = (rd or {}).get("name") or "Round"
+        anum = r.get("attempt_number")
+        if r.get("attempt_id"):   # authoritative attempt number from the attempt itself
+            try:
+                att = await db.at_attempts.find_one({"_id": C.oid(r["attempt_id"])}, {"attempt_number": 1})
+                if att and att.get("attempt_number"):
+                    anum = att["attempt_number"]
+            except Exception:
+                pass
         by_attempt.setdefault(k, {"attempt_id": r.get("attempt_id"),
-                                  "attempt_number": r.get("attempt_number"), "round_id": rid,
+                                  "attempt_number": anum, "round_id": rid,
                                   "round_name": rname.get(rid, "Round"),
                                   "recordings": {}})
         by_attempt[k]["recordings"][r.get("recording_type")] = _rec_out(r)

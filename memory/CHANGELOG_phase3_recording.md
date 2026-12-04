@@ -153,3 +153,36 @@ hiring_ai_testing only; hr_analytics untouched; no deploy; no live messaging.
 NOT verified in-tool: interactive Chrome capture of the candidate screens (logo, submit overlay,
 3s/5s recording windows) — the automation browser is flagged as a bot by the app's analytics and
 showed a persistent "Loading…"; recommend a manual Chrome pass.
+
+## 2026-12-04 — Synchronized dual-video admin player + candidate logo
+
+Synchronized viewer (AssessmentsHub.js `SyncPlayer` + recording.py):
+- "▶ Watch Both Recordings" button per round/attempt group in Results → View Full Result →
+  Recordings. Opens a modal with Screen (left) + Camera/Mic (right) and ONE shared control bar:
+  Play Both, Pause Both, Restart, shared seek slider, time display, volume + mute, Fullscreen, Close.
+- Alignment uses a single session-relative JS clock; each video's target = sharedTime − offset,
+  where offsets come from `capture_start_ms` (added to `_rec_out`). Drift corrected only when >0.3s
+  (no stutter). Out-of-range footage shows a "not available yet" overlay (no fabrication).
+- Screen video always muted; camera carries audio; one shared volume/mute. Fullscreen shows both.
+  Close pauses both, revokes blob URLs, cancels the rAF loop.
+- Playback streams the backend-assembled webm (`/recordings/{id}/stream`, admin cookie auth, short-
+  lived, audited); individual Download Screen / Download Camera+Mic preserved. No merging/transcoding.
+- CRITICAL fix (found + verified by testing agent): Chrome MediaRecorder WebM has no Duration header
+  so `video.duration===Infinity` → `primeDuration()` seeks to 1e101, waits for `durationchange`,
+  resets to 0, recomputes the timeline. Verified on REAL media: durations 64.85/65.23s & 53.22/53.71s,
+  Play Both advances both ~1s/s with max drift 0.09s, Pause freezes, Seek-50% jumps both, Restart
+  resets, mute/volume hit camera only, Close unmounts. (iteration_81 ALL PASS.)
+- admin_recordings now reads the authoritative `attempt_number` from the attempt doc and includes
+  `round_name` so each round/attempt is a distinct, correctly-labelled group.
+
+Candidate logo: replaced the `.png` with the approved `/blubridge-logo.webp` (147×23, exact asset
+from hiring.blubrg.com, copied locally for reliable dev loading) in the candidate Header (all
+journey screens) + login card; aspect ratio preserved (w-auto), alt "BluBridge Technologies".
+Verified rendering in iteration_80 (naturalWidth 147, complete, no errors).
+
+Tests: recording 35/35 (real R2, incl. the attempt-number/grouping change), frontend E2E
+iteration_80 (logo + hub regressions + sync viewer mounts) and iteration_81 (real-media synchronized
+playback ALL PASS). RECORDING_ENABLED restored OFF (fail-closed) in .env + tmpfs; code defaults OFF
+when absent. Dev DB hiring_ai_testing only; hr_analytics untouched; no deploy; no live messaging.
+Known limitation: real screen/camera/mic CAPTURE still needs a human (getDisplayMedia can't be granted
+in automation); the 3s/5s capture windows from the prior correction remain manual-verify only.
