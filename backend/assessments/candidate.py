@@ -475,10 +475,6 @@ async def start_round(rid: str, request: Request):
     rnd = await db.at_rounds.find_one({"_id": C.oid(rid), "status": "published", "active": True})
     if not rnd or rid not in ((camp.get("round_ids")) or []):
         raise HTTPException(404, "Round not available")
-    form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": candid})
-    form_fields = await _first_round_form(db, cid)
-    if not _form_ok(form_fields, form):
-        raise HTTPException(400, "Please complete the registration form first")
 
     # resume active attempt (idempotent) — allowed any time, finishes under its timer
     active = await db.at_attempts.find_one({"campaign_id": cid, "round_id": rid, "candidate_id": candid, "status": "in_progress"})
@@ -486,6 +482,16 @@ async def start_round(rid: str, request: Request):
         active = await C.maybe_expire(active)
         if active.get("status") == "in_progress":
             return _attempt_state(active)
+
+    # fail-closed recording gate (no-op unless RECORDING_ENABLED) — recording must be
+    # active before the form is even reachable, so this precedes the form check
+    from .recording import enforce_recording_for_start
+    await enforce_recording_for_start(candid, rid)
+
+    form = await db.at_form_responses.find_one({"campaign_id": cid, "candidate_id": candid})
+    form_fields = await _first_round_form(db, cid)
+    if not _form_ok(form_fields, form):
+        raise HTTPException(400, "Please complete the registration form first")
 
     rounds = await _published_rounds(db, cid)
     idx = next((i for i, r in enumerate(rounds) if C.sid(r["_id"]) == rid), None)
@@ -580,6 +586,8 @@ async def start_round(rid: str, request: Request):
             return _attempt_state(again)
         raise HTTPException(409, "Could not start attempt. Please refresh.")
     doc["_id"] = res.inserted_id
+    from .recording import link_session_to_attempt
+    await link_session_to_attempt(candid, rid, C.sid(res.inserted_id), attempt_number)
     return _attempt_state(doc)
 
 

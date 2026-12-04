@@ -544,6 +544,11 @@ async def ensure_assess_indexes():
         await _db.at_candidates.create_index([("campaign_id", 1), ("phone", 1)])
         await _db.at_candidates.create_index([("email", 1)])
         await _db.at_candidates.create_index([("phone", 1)])
+        await _db.at_recordings.create_index([("session_id", 1), ("recording_type", 1)])
+        await _db.at_recordings.create_index([("candidate_id", 1), ("round_id", 1), ("status", 1)])
+        await _db.at_recordings.create_index([("campaign_id", 1), ("participation_key", 1)])
+        await _db.at_recordings.create_index([("attempt_id", 1)])
+        await _db.at_recordings.create_index([("retention_deadline", 1)])
         # attempts unique key now includes participation_number (multi-participation support)
         try:
             await _db.at_attempts.drop_index("campaign_id_1_round_id_1_candidate_id_1_attempt_number_1")

@@ -2,10 +2,25 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams } from 'react-router-dom';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Clock, Warning, CheckCircle, XCircle, CaretLeft, CaretRight, FloppyDisk, LockKey } from '@phosphor-icons/react';
+import { Clock, Warning, CheckCircle, XCircle, CaretLeft, CaretRight, FloppyDisk, LockKey, VideoCamera, Microphone, Monitor } from '@phosphor-icons/react';
 
 const API = process.env.REACT_APP_BACKEND_URL;
 const imgSrc = (u) => (!u ? '' : (u.startsWith('http') || u.startsWith('data:') ? u : `${API}${u}`));
+const CONSENT_VERSION = 'rec-consent-v1';
+
+// Shared recording controller: created once per login, keeps streams/recorders alive
+// across phase changes, uploads chunks during the whole session, stops at the end.
+function useRecordingController(cax) {
+    const ref = useRef({ active: false, sid: null, streams: [], recorders: [], seqs: { screen: 0, camera: 0 } });
+    const stop = useCallback(async (abandon) => {
+        const s = ref.current;
+        s.recorders.forEach(r => { try { r.stop(); } catch {} });
+        s.streams.forEach(st => st.getTracks().forEach(t => t.stop()));
+        if (s.sid) { try { await cax('post', `/candidate/recording/${s.sid}/${abandon ? 'abandon' : 'finalize'}`); } catch {} }
+        ref.current = { active: false, sid: null, streams: [], recorders: [], seqs: { screen: 0, camera: 0 } };
+    }, [cax]);
+    return { ref, stop };
+}
 
 export default function CandidateTest() {
     const { campaignId } = useParams();
@@ -15,6 +30,9 @@ export default function CandidateTest() {
     const [campaign, setCampaign] = useState(null);
     const [me, setMe] = useState(null);
     const [st, setSt] = useState(null);           // sequential state (one step only)
+    const [recCfg, setRecCfg] = useState({ enabled: false });
+    const [recReady, setRecReady] = useState(false);
+    const rec = useRecordingController((m, p, d) => cax(m, p, d));
     const [pendingRound, setPendingRound] = useState(null);
     const [attempt, setAttempt] = useState(null);
     const [result, setResult] = useState(null);
@@ -38,7 +56,7 @@ export default function CandidateTest() {
                 setCampaign(c.data);
                 if (!c.data.open) { setPhase('closed'); return; }
                 if (token) {
-                    try { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadState(); setPhase('flow'); return; }
+                    try { const m = await cax('get', '/candidate/me'); setMe(m.data); await loadState(); try { const rc = await cax('get', '/candidate/recording/config'); setRecCfg(rc.data); } catch {} setPhase('flow'); return; }
                     catch { localStorage.removeItem(tokenKey); setToken(''); }
                 }
                 setPhase('login');
@@ -58,14 +76,16 @@ export default function CandidateTest() {
         <div className="min-h-screen bg-slate-50 text-slate-900">
             <Header campaign={campaign} me={me} onLogout={() => { localStorage.removeItem(tokenKey); setToken(''); setPhase('login'); }} />
             <main className="max-w-3xl mx-auto px-4 py-8">
-                {phase === 'flow' && st && <FlowGate st={st}
+                {phase === 'flow' && st && recCfg.enabled && !recReady && (st.stage === 'needs_form' || st.stage === 'round') && st.round &&
+                    <RecordingGate roundId={st.round.id} rec={rec} cax={cax} onReady={() => setRecReady(true)} />}
+                {phase === 'flow' && st && (!recCfg.enabled || recReady || !(st.stage === 'needs_form' || st.stage === 'round') || !st.round) && <FlowGate st={st}
                     onFillForm={() => setPhase('form')}
                     onBeginRound={(r) => { setPendingRound(r); setPhase('instructions'); }}
                     onResume={(r) => resumeRound(r)} />}
                 {phase === 'form' && <FormScreen fields={st?.form_fields || []} cax={cax} onDone={async () => { await loadState(); setPhase('flow'); }} />}
                 {phase === 'instructions' && pendingRound && <Instructions round={pendingRound} onBegin={() => beginRound(pendingRound)} onBack={async () => { await loadState(); setPhase('flow'); }} />}
                 {phase === 'test' && attempt && <TestScreen attempt={attempt} cax={cax} onFinished={(res) => { setResult(res); setPhase('result'); }} />}
-                {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { await loadState(); setPhase('flow'); }} />}
+                {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { if (recCfg.enabled) { await rec.stop(false); setRecReady(false); } await loadState(); setPhase('flow'); }} />}
             </main>
         </div>
     );
@@ -481,6 +501,102 @@ function ResultScreen({ result, onContinue }) {
                     ? <button onClick={go} disabled={busy} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm disabled:opacity-60">{busy ? 'Loading…' : (result.continue_label || 'Continue to Next Round')}</button>
                     : <button onClick={go} disabled={busy} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm disabled:opacity-60">{busy ? 'Loading…' : (result.final_label || 'Finish')}</button>}
             </div>
+        </div>
+    );
+}
+
+function RecordingGate({ roundId, rec, cax, onReady }) {
+    const [consent, setConsent] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [perm, setPerm] = useState({ screen: null, camera: null, microphone: null });
+    const [err, setErr] = useState('');
+
+    const uploadLoop = (sid, stream, rtype) => {
+        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus') ? 'video/webm;codecs=vp9,opus'
+            : (MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus') ? 'video/webm;codecs=vp8,opus' : 'video/webm');
+        const mr = new MediaRecorder(stream, { mimeType: mime });
+        mr.ondataavailable = async (e) => {
+            if (!e.data || !e.data.size) return;
+            const seq = rec.ref.current.seqs[rtype]++;
+            const fd = new FormData();
+            fd.append('recording_type', rtype); fd.append('seq', seq);
+            fd.append('file', e.data, `${rtype}_${seq}.webm`);
+            try { await cax('post', `/candidate/recording/${sid}/chunk`, fd); } catch {}
+        };
+        mr.start(5000); // 5s chunks uploaded during the whole session
+        return { mr, mime };
+    };
+
+    const allow = async () => {
+        setErr(''); setBusy(true);
+        let screenStream, camStream;
+        try {
+            screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+            setPerm(p => ({ ...p, screen: true }));
+        } catch { setPerm(p => ({ ...p, screen: false })); setErr('Screen sharing is mandatory. Please allow screen capture.'); setBusy(false); return; }
+        try {
+            camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+            const hasAudio = camStream.getAudioTracks().length > 0;
+            setPerm(p => ({ ...p, camera: true, microphone: hasAudio }));
+            if (!hasAudio) throw new Error('no-mic');
+        } catch {
+            setPerm(p => ({ ...p, camera: false, microphone: false }));
+            screenStream && screenStream.getTracks().forEach(t => t.stop());
+            setErr('Camera and microphone are mandatory. Please allow both.'); setBusy(false); return;
+        }
+        const surface = (screenStream.getVideoTracks()[0]?.getSettings?.() || {}).displaySurface;
+        try {
+            await cax('post', '/candidate/recording/consent', { version: CONSENT_VERSION });
+            const r = await cax('post', '/candidate/recording/session', {
+                round_id: roundId, consent_version: CONSENT_VERSION,
+                screen: true, camera: true, microphone: true, surface, mime_type: 'video/webm',
+            });
+            const sid = r.data.session_id;
+            rec.ref.current.active = true; rec.ref.current.sid = sid;
+            rec.ref.current.streams = [screenStream, camStream];
+            const s1 = uploadLoop(sid, screenStream, 'screen');
+            const s2 = uploadLoop(sid, camStream, 'camera');
+            rec.ref.current.recorders = [s1.mr, s2.mr];
+            // if the candidate stops screen share mid-session, report interruption
+            screenStream.getVideoTracks()[0].onended = () => { cax('post', `/candidate/recording/${sid}/interrupt?track=screen&recovered=false`).catch(() => {}); };
+            toast.success('Recording started');
+            onReady();
+        } catch (e) {
+            [screenStream, camStream].forEach(s => s && s.getTracks().forEach(t => t.stop()));
+            setErr(e.response?.data?.detail || 'Recording could not start. Please retry.'); setBusy(false);
+        }
+    };
+
+    const Row = ({ ok, icon, label }) => (
+        <div className="flex items-center gap-2 text-sm" data-testid={`perm-${label.toLowerCase().split(' ')[0]}`}>
+            {ok === true ? <CheckCircle className="text-emerald-500" weight="fill" /> : ok === false ? <XCircle className="text-rose-500" weight="fill" /> : <span className="w-4 h-4 rounded-full border border-slate-300 inline-block" />}
+            {icon}<span className={ok === true ? 'text-emerald-700' : ok === false ? 'text-rose-700' : 'text-slate-600'}>{label}</span>
+        </div>
+    );
+
+    return (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-xl mx-auto" data-testid="recording-gate">
+            <h2 className="text-lg font-bold text-slate-800 mb-2">Recording Permissions Required</h2>
+            <div className="text-sm text-slate-600 space-y-1 mb-4">
+                <p>This proctored assessment requires <b>screen</b>, <b>camera</b> and <b>microphone</b> recording.</p>
+                <p>Recording begins <b>before</b> the registration form and continues throughout the assessment.</p>
+                <p>Recordings are stored privately, accessible only to authorized administrators, and kept for 90 days.</p>
+                <p>Stopping any required recording may automatically end a started assessment. Refusing permission prevents participation.</p>
+            </div>
+            <div className="grid grid-cols-3 gap-2 mb-4 p-3 bg-slate-50 rounded-lg">
+                <Row ok={perm.screen} icon={<Monitor size={16} />} label="Screen share" />
+                <Row ok={perm.camera} icon={<VideoCamera size={16} />} label="Camera video" />
+                <Row ok={perm.microphone} icon={<Microphone size={16} />} label="Microphone audio" />
+            </div>
+            <label className="flex items-start gap-2 text-sm text-slate-700 mb-4 cursor-pointer">
+                <input type="checkbox" className="mt-0.5" checked={consent} data-testid="recording-consent" onChange={e => setConsent(e.target.checked)} />
+                <span>I understand and consent to mandatory screen, camera and microphone recording as described above.</span>
+            </label>
+            {err && <div className="mb-3 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded p-2.5" data-testid="recording-error">{err}</div>}
+            <button onClick={allow} disabled={!consent || busy} data-testid="allow-recording-btn" className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm disabled:opacity-50">
+                {busy ? 'Starting recording…' : 'Allow Screen, Camera & Microphone'}
+            </button>
+            {err && <button onClick={allow} disabled={busy} data-testid="retry-recording-btn" className="w-full mt-2 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm">Retry Permissions</button>}
         </div>
     );
 }

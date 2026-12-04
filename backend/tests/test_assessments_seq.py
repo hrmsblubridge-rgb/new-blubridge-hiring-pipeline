@@ -22,6 +22,7 @@ TODAY = datetime.datetime.now(IST).strftime("%Y-%m-%d")
 PASS, FAIL = [], []
 def ck(n, c, det=""): (PASS if c else FAIL).append(n); print(("PASS " if c else "FAIL ") + n + ("" if c else f" :: {det}"))
 st = int(time.time())
+def PH(n): return f"96{str(st)[-7:]}{n}"
 ck("dev DB", os.environ["DB_NAME"] == "hiring_ai_testing", os.environ["DB_NAME"])
 
 # ── build 2-round campaign ──
@@ -41,8 +42,8 @@ def mk(name, email, phone):
     r = a("post", f"/campaigns/{cid}/candidates", json={"name": name, "email": email, "phone": phone, "test_date": TODAY})
     return r.json()["id"], r.json()["temp_password"]
 
-idA, pwA = mk("Seq Alpha", f"sqa{st}@t.dev", "9100000001")
-idB, pwB = mk("Seq Bravo", f"sqb{st}@t.dev", "9100000002")
+idA, pwA = mk("Seq Alpha", f"sqa{st}@t.dev", PH(1))
+idB, pwB = mk("Seq Bravo", f"sqb{st}@t.dev", PH(2))
 
 FORBIDDEN = {"score", "max_score", "percentage", "correct_count", "incorrect_count", "correct_answer",
              "answer_key", "shortlisted", "automatic_result", "final_decision", "override_reason",
@@ -149,12 +150,12 @@ def b64csv(rows):
     return "data:text/csv;base64," + base64.b64encode(buf.getvalue().encode()).decode()
 cname = f"SQ_Camp_{st}"
 content = b64csv([
-    ["Uniq One", f"u1_{st}@t.dev", "9170000001", cname, TODAY],       # valid
-    ["Dup Email", f"same_{st}@t.dev", "9170000002", cname, TODAY],    # file dup email (row3)
-    ["Dup Email2", f"same_{st}@t.dev", "9170000003", cname, TODAY],   # file dup email (row4)
-    ["Dup Phone", f"u4_{st}@t.dev", "9170000009", cname, TODAY],      # file dup phone (row5)
-    ["Dup Phone2", f"u5_{st}@t.dev", "9170000009", cname, TODAY],     # file dup phone (row6)
-    ["DB Conflict", f"sqa{st}@t.dev", "9170000007", cname, TODAY],    # existing DB email (row7)
+    ["Uniq One", f"u1_{st}@t.dev", f"97{str(st)[-7:]}1", cname, TODAY],   # valid
+    ["Dup Email", f"same_{st}@t.dev", f"97{str(st)[-7:]}2", cname, TODAY],   # file dup email (row3)
+    ["Dup Email2", f"same_{st}@t.dev", f"97{str(st)[-7:]}3", cname, TODAY],   # file dup email (row4)
+    ["Dup Phone", f"u4_{st}@t.dev", f"97{str(st)[-7:]}9", cname, TODAY],   # file dup phone (row5)
+    ["Dup Phone2", f"u5_{st}@t.dev", f"97{str(st)[-7:]}9", cname, TODAY],   # file dup phone (row6)
+    ["DB Conflict", f"sqa{st}@t.dev", f"97{str(st)[-7:]}7", cname, TODAY],   # existing DB email (row7)
 ])
 val = a("post", "/candidates/import/validate", json={"filename": "c.csv", "content_b64": content}).json()
 err_rows = {e["row"]: e["error"] for e in val["errors"]}

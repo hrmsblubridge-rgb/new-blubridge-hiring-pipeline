@@ -12,12 +12,16 @@ from .common import (
 )
 from .admin import admin_router
 from .candidate import candidate_router
+from . import recording  # noqa: F401  (registers recording routes + R2 provider)
+from .recording import RECORDING_ENABLED, recording_status
 
 __all__ = [
     "init_assessments",
     "ensure_assess_indexes",
     "start_sweeper",
     "ASSESSMENTS_ENABLED",
+    "RECORDING_ENABLED",
+    "recording_status",
     "admin_router",
     "candidate_router",
 ]
