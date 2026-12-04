@@ -85,7 +85,7 @@ async def public_campaign(cid: str, request: Request):
     if not C.ASSESSMENTS_ENABLED:
         raise HTTPException(404, "Not found")
     db = C.get_db()
-    c = await db.at_campaigns.find_one({"_id": C.oid(cid)})
+    c = await C.resolve_campaign(db, cid)
     if not c:
         raise HTTPException(404, "Assessment not found")
     open_now = c.get("status") == "published"
@@ -123,20 +123,21 @@ async def request_otp(body: OtpRequestIn, request: Request):
     if not C.ASSESSMENTS_ENABLED:
         raise HTTPException(404, "Not found")
     db = C.get_db()
-    c = await db.at_campaigns.find_one({"_id": C.oid(body.campaign_id)})
+    c = await C.resolve_campaign(db, body.campaign_id)
     if not c:
         raise HTTPException(404, "Assessment not found")
     if c.get("login_method") != "otp":
         raise HTTPException(400, "This assessment does not use OTP login")
+    cid = C.sid(c["_id"])
     email = C.norm_email(body.email)
-    await C.check_rate_limit(f"otp_req:{body.campaign_id}:{email}", limit=5, window_sec=300)
-    cand = await db.at_candidates.find_one({"campaign_id": body.campaign_id, "email": email})
+    await C.check_rate_limit(f"otp_req:{cid}:{email}", limit=5, window_sec=300)
+    cand = await db.at_candidates.find_one({"campaign_id": cid, "email": email})
     # Always behave the same to avoid user enumeration.
     import random as _r
     code = f"{_r.randint(0, 999999):06d}"
     if cand:
         await db.at_otps.update_one(
-            {"campaign_id": body.campaign_id, "email": email},
+            {"campaign_id": cid, "email": email},
             {"$set": {"code": code, "expires_at": C.now_utc().timestamp() + 300,
                       "attempts": 0, "created_at": C.now_utc()}},
             upsert=True,
@@ -153,22 +154,23 @@ async def candidate_login(body: LoginIn, request: Request):
     if not C.ASSESSMENTS_ENABLED:
         raise HTTPException(404, "Not found")
     db = C.get_db()
-    c = await db.at_campaigns.find_one({"_id": C.oid(body.campaign_id)})
+    c = await C.resolve_campaign(db, body.campaign_id)
     if not c:
         raise HTTPException(404, "Assessment not found")
     await _assert_open(db, c)
+    cid = C.sid(c["_id"])
     email = C.norm_email(body.email)
     ip = request.client.host if request.client else "?"
-    await C.check_rate_limit(f"login:{body.campaign_id}:{email}", limit=8, window_sec=300)
+    await C.check_rate_limit(f"login:{cid}:{email}", limit=8, window_sec=300)
     await C.check_rate_limit(f"login_ip:{ip}", limit=30, window_sec=300)
 
-    cand = await db.at_candidates.find_one({"campaign_id": body.campaign_id, "email": email})
+    cand = await db.at_candidates.find_one({"campaign_id": cid, "email": email})
     method = C.effective_login_method(cand, c) if cand else c.get("login_method", "password")
     GENERIC = "Invalid credentials. Please check your details and try again."
     efp = C.email_fingerprint(email)
 
     async def _fail(reason, code=401, msg=GENERIC):
-        await C.log_security("login_failed", campaign_id=body.campaign_id,
+        await C.log_security("login_failed", campaign_id=cid,
                              candidate_id=C.sid(cand["_id"]) if cand else None,
                              email_hash=efp, ip=ip, outcome=reason)
         raise HTTPException(code, msg)
@@ -183,7 +185,7 @@ async def candidate_login(body: LoginIn, request: Request):
         if not body.password or not C.verify_password(body.password, cand.get("password_hash", "")):
             await _fail("bad_password")
     elif method == "otp":
-        rec = await db.at_otps.find_one({"campaign_id": body.campaign_id, "email": email})
+        rec = await db.at_otps.find_one({"campaign_id": cid, "email": email})
         if not rec or not body.otp:
             await _fail("no_otp")
         if rec.get("attempts", 0) >= 5:
@@ -197,12 +199,12 @@ async def candidate_login(body: LoginIn, request: Request):
     else:
         raise HTTPException(400, "Unsupported login method")
 
-    await C.log_security("login_ok", campaign_id=body.campaign_id, candidate_id=C.sid(cand["_id"]),
+    await C.log_security("login_ok", campaign_id=cid, candidate_id=C.sid(cand["_id"]),
                          email_hash=efp, ip=ip, outcome="ok")
-    token = C.issue_candidate_token(C.sid(cand["_id"]), body.campaign_id)
+    token = C.issue_candidate_token(C.sid(cand["_id"]), cid)
     return {"token": token, "candidate": {"id": C.sid(cand["_id"]), "name": cand.get("name"),
                                           "email": cand.get("email")},
-            "campaign": {"id": body.campaign_id, "name": c.get("name")}}
+            "campaign": {"id": cid, "name": c.get("name")}}
 
 
 @candidate_router.post("/public/login-method")
@@ -213,10 +215,10 @@ async def login_method(body: OtpRequestIn, request: Request):
     if not C.ASSESSMENTS_ENABLED:
         raise HTTPException(404, "Not found")
     db = C.get_db()
-    c = await db.at_campaigns.find_one({"_id": C.oid(body.campaign_id)})
+    c = await C.resolve_campaign(db, body.campaign_id)
     if not c:
         raise HTTPException(404, "Assessment not found")
-    cand = await db.at_candidates.find_one({"campaign_id": body.campaign_id, "email": C.norm_email(body.email)})
+    cand = await db.at_candidates.find_one({"campaign_id": C.sid(c["_id"]), "email": C.norm_email(body.email)})
     method = C.effective_login_method(cand, c) if cand else c.get("login_method", "password")
     return {"method": method}
 

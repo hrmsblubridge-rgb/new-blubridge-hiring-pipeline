@@ -22,6 +22,46 @@ def _slugify(name: str) -> str:
     return s or "round"
 
 
+async def _unique_campaign_slug(db, base: str, exclude_id: Optional[str] = None) -> str:
+    """Normalize + guarantee a unique campaign slug (appends -2, -3 … on collision)."""
+    root = _slugify(base) or "assessment"
+    slug, n = root, 1
+    while True:
+        clash = await db.at_campaigns.find_one({"slug": slug})
+        if not clash or (exclude_id and C.sid(clash["_id"]) == exclude_id):
+            return slug
+        n += 1
+        slug = f"{root}-{n}"
+
+
+async def _known_job_roles(db) -> Dict[str, str]:
+    """Catalog of recognized Hiring Website job roles (lowercase name -> canonical).
+    Empty in environments without a catalog, in which case any role is accepted."""
+    out: Dict[str, str] = {}
+    try:
+        async for r in db.bb_job_roles.find({}, {"_id": 0, "name": 1}):
+            nm = (r.get("name") or "").strip()
+            if nm:
+                out[nm.lower()] = nm
+    except Exception:
+        pass
+    return out
+
+
+def _validate_job_role(raw: str, catalog: Dict[str, str]):
+    """Returns (canonical_role, error). Job role is optional; when the catalog is
+    non-empty an unrecognized role yields a row-specific error."""
+    v = (raw or "").strip()
+    if not v:
+        return "", None
+    if not catalog:
+        return v, None
+    hit = catalog.get(v.lower())
+    if hit:
+        return hit, None
+    return v, f"Unrecognized job role '{v}'. Use a role from the Hiring Website catalog."
+
+
 # ═══════════════════════════ models ═══════════════════════════
 class FormField(BaseModel):
     key: str
@@ -38,6 +78,7 @@ class CampaignIn(BaseModel):
     name: str
     description: str = ""
     job_role: str = ""
+    slug: str = ""
     job_opening_id: Optional[str] = None
     opens_at: Optional[str] = None
     closes_at: Optional[str] = None
@@ -151,11 +192,16 @@ class DecisionIn(BaseModel):
 
 # ═══════════════════════════ serializers ═══════════════════════════
 def _campaign_out(c: Dict[str, Any]) -> Dict[str, Any]:
+    base = C.base_url()
+    slug = c.get("slug", "")
     return {
         "id": C.sid(c["_id"]),
         "name": c.get("name"),
         "description": c.get("description", ""),
         "job_role": c.get("job_role", ""),
+        "slug": slug,
+        "candidate_url": (f"{base}/assessment/{slug}" if base and slug else
+                          (f"/assessment/{slug}" if slug else f"/assessment/{C.sid(c['_id'])}")),
         "job_opening_id": c.get("job_opening_id"),
         "opens_at": C.iso(c.get("opens_at")),
         "closes_at": C.iso(c.get("closes_at")),
@@ -224,8 +270,13 @@ def _question_out(q: Dict[str, Any], include_answer: bool = True) -> Dict[str, A
 async def create_campaign(body: CampaignIn, request: Request):
     admin = await C.require_admin(request)
     db = C.get_db()
+    jr_cat = await _known_job_roles(db)
+    job_role, jr_err = _validate_job_role(body.job_role, jr_cat)
+    if jr_err:
+        raise HTTPException(400, jr_err)
     doc = {
-        "name": body.name, "description": body.description, "job_role": body.job_role,
+        "name": body.name, "description": body.description, "job_role": job_role,
+        "slug": await _unique_campaign_slug(db, body.slug or body.name),
         "job_opening_id": body.job_opening_id,
         "opens_at": C.parse_dt(body.opens_at), "closes_at": C.parse_dt(body.closes_at),
         "login_method": body.login_method, "general_instructions": body.general_instructions,
@@ -281,13 +332,23 @@ async def update_campaign(cid: str, body: CampaignIn, request: Request):
     c = await db.at_campaigns.find_one({"_id": C.oid(cid)})
     if not c:
         raise HTTPException(404, "Campaign not found")
+    jr_cat = await _known_job_roles(db)
+    job_role, jr_err = _validate_job_role(body.job_role, jr_cat)
+    if jr_err:
+        raise HTTPException(400, jr_err)
     upd = {
-        "name": body.name, "description": body.description, "job_role": body.job_role,
+        "name": body.name, "description": body.description, "job_role": job_role,
         "job_opening_id": body.job_opening_id,
         "opens_at": C.parse_dt(body.opens_at), "closes_at": C.parse_dt(body.closes_at),
         "login_method": body.login_method, "general_instructions": body.general_instructions,
         "form_fields": [f.dict() for f in body.form_fields], "round_ids": body.round_ids, "updated_at": C.now_utc(),
     }
+    # Slug is only (re)generated when the admin explicitly edits it — a published
+    # slug is never silently changed just because the campaign name changed.
+    if not c.get("slug"):
+        upd["slug"] = await _unique_campaign_slug(db, body.slug or body.name, exclude_id=cid)
+    elif body.slug and _slugify(body.slug) != c.get("slug"):
+        upd["slug"] = await _unique_campaign_slug(db, body.slug, exclude_id=cid)
     await db.at_campaigns.update_one({"_id": C.oid(cid)}, {"$set": upd})
     await C.audit("campaign.update", admin, campaign_id=cid)
     c = await db.at_campaigns.find_one({"_id": C.oid(cid)})
@@ -708,9 +769,12 @@ async def _create_candidate(db, campaign_id: str, body: CandidateIn, login_metho
                 "error": "duplicate_identity",
                 "message": "A candidate with this email or phone already exists. To let an existing candidate take another campaign, use 'Allow Another Test'.",
                 "conflicts": conflicts})
+    job_role, jr_err = _validate_job_role(body.job_role, await _known_job_roles(db))
+    if jr_err:
+        raise HTTPException(400, jr_err)
     doc = {
         "campaign_id": campaign_id, "name": body.name, "email": email, "phone": phone,
-        "job_role": body.job_role, "applicant_ref": body.applicant_ref,
+        "job_role": job_role, "applicant_ref": body.applicant_ref,
         "test_date": C.valid_date_str(body.test_date),
         "use_phone_as_password": body.use_phone_as_password,
         "archived": False,
@@ -780,6 +844,7 @@ async def bulk_candidates(cid: str, request: Request):
 
 @admin_router.get("/campaigns/{cid}/candidates")
 async def list_candidates(cid: str, request: Request, q: str = Query(""), status: str = Query(""),
+                          job_role: str = Query(""),
                           date_from: str = Query(""), date_to: str = Query(""),
                           include_archived: bool = Query(False),
                           sort_by: str = Query("created_at"), sort_dir: str = Query("desc"),
@@ -791,7 +856,9 @@ async def list_candidates(cid: str, request: Request, q: str = Query(""), status
         query["archived"] = {"$ne": True}
     if q:
         rx = {"$regex": re.escape(q.strip()), "$options": "i"}
-        query["$or"] = [{"name": rx}, {"email": rx}, {"phone": rx}]
+        query["$or"] = [{"name": rx}, {"email": rx}, {"phone": rx}, {"job_role": rx}]
+    if job_role:
+        query["job_role"] = {"$regex": re.escape(job_role.strip()), "$options": "i"}
     if date_from or date_to:
         dr = {}
         if C.valid_date_str(date_from):
@@ -849,7 +916,10 @@ async def update_candidate(cand_id: str, body: CandidateEditIn, request: Request
     if body.phone is not None:
         upd["phone"] = C.norm_phone(body.phone)
     if body.job_role is not None:
-        upd["job_role"] = body.job_role
+        jr, jr_err = _validate_job_role(body.job_role, await _known_job_roles(db))
+        if jr_err:
+            raise HTTPException(400, jr_err)
+        upd["job_role"] = jr
     if body.test_date is not None:
         upd["test_date"] = C.valid_date_str(body.test_date)
     if body.use_phone_as_password is not None and body.use_phone_as_password != c.get("use_phone_as_password"):
@@ -1419,11 +1489,15 @@ async def _consolidated_rows(db, cid: str) -> Dict[str, Any]:
 
 
 def _filter_consolidated(rows, *, q="", outcome="", attended="", date_from="", date_to="",
-                         round_id="", shortlisted="", submission_reason=""):
+                         round_id="", shortlisted="", submission_reason="", job_role=""):
     if q:
         ql = q.strip().lower()
         rows = [r for r in rows if ql in (r["candidate_name"] or "").lower()
-                or ql in (r["candidate_email"] or "").lower() or ql in (r.get("candidate_phone") or "").lower()]
+                or ql in (r["candidate_email"] or "").lower() or ql in (r.get("candidate_phone") or "").lower()
+                or ql in (r.get("job_role") or "").lower()]
+    if job_role:
+        jl = job_role.strip().lower()
+        rows = [r for r in rows if jl in (r.get("job_role") or "").lower()]
     if outcome:
         rows = [r for r in rows if r["final_outcome"] == outcome]
     if attended == "attended":
@@ -1455,6 +1529,7 @@ async def results_consolidated(cid: str, request: Request,
                                date_from: str = Query(""), date_to: str = Query(""),
                                round_id: str = Query(""), shortlisted: str = Query(""),
                                submission_reason: str = Query(""), attended: str = Query(""),
+                               job_role: str = Query(""),
                                sort_by: str = Query("candidate_name"), sort_dir: str = Query("asc"),
                                page: int = Query(1), page_size: int = Query(25)):
     await C.require_admin(request)
@@ -1462,7 +1537,8 @@ async def results_consolidated(cid: str, request: Request,
     data = await _consolidated_rows(db, cid)
     rows = _filter_consolidated(data["rows"], q=q, outcome=outcome, attended=attended,
                                 date_from=date_from, date_to=date_to, round_id=round_id,
-                                shortlisted=shortlisted, submission_reason=submission_reason)
+                                shortlisted=shortlisted, submission_reason=submission_reason,
+                                job_role=job_role)
     def _key(r):
         if sort_by == "participation_number":
             return r.get("participation_number") or 0
@@ -1521,7 +1597,8 @@ async def _filtered_consolidated(db, cid, request):
                                 attended=qp.get("attended", ""), date_from=qp.get("date_from", ""),
                                 date_to=qp.get("date_to", ""), round_id=qp.get("round_id", ""),
                                 shortlisted=qp.get("shortlisted", ""),
-                                submission_reason=qp.get("submission_reason", ""))
+                                submission_reason=qp.get("submission_reason", ""),
+                                job_role=qp.get("job_role", ""))
     return data, rows
 
 
@@ -1842,7 +1919,9 @@ async def admin_campaign_preview(cid: str, request: Request):
 async def assess_config(request: Request):
     await C.require_admin(request)
     base = C.base_url()
-    return {"base_url": base, "candidate_url_template": f"{base}/assessment/{{campaign_id}}" if base else "/assessment/{campaign_id}"}
+    return {"base_url": base,
+            "candidate_url_template": f"{base}/assessment/{{slug}}" if base else "/assessment/{slug}",
+            "candidate_id_url_template": f"{base}/assessment/{{campaign_id}}" if base else "/assessment/{campaign_id}"}
 
 
 # ═══════════════════════════ persistent image storage (MongoDB-backed) ═══════════════════════════
@@ -2034,7 +2113,7 @@ async def bulk_upload_questions_file(request: Request):
 
 # ═══════════════════════════ candidate CSV/XLSX import (validate → confirm) ═══════════════════════════
 CANDIDATE_COLUMNS = ["name", "email", "phone", "campaign_id", "campaign_name", "test_date",
-                     "use_phone_as_password", "password"]
+                     "use_phone_as_password", "password", "job_role"]
 
 
 def _parse_rows(filename: str, raw: bytes) -> List[Dict[str, str]]:
@@ -2074,6 +2153,7 @@ async def _validate_candidate_rows(db, records):
     the same file (both conflicting rows flagged) and against every existing
     assessment candidate (global, incl. archived)."""
     # pass 1: parse + basic validation
+    jr_cat = await _known_job_roles(db)
     parsed = []
     for i, row in enumerate(records):
         rn = i + 2
@@ -2085,11 +2165,14 @@ async def _validate_candidate_rows(db, records):
         upap = _yesno(row.get("use_phone_as_password"))
         password = (row.get("password") or "").strip()
         raw_upap = str(row.get("use_phone_as_password") or "").strip()
+        job_role, jr_err = _validate_job_role(row.get("job_role") or "", jr_cat)
         camp = cerr = None
         if not name:
             p["error"] = "Missing candidate name"
         elif "@" not in email:
             p["error"] = "Invalid email"
+        elif jr_err:
+            p["error"] = jr_err
         else:
             camp, cerr = await C.match_campaign(row.get("campaign_id"), row.get("campaign_name"))
             if cerr:
@@ -2103,7 +2186,7 @@ async def _validate_candidate_rows(db, records):
             elif upap is False and not password:
                 p["error"] = "Password required because use_phone_as_password is NO"
         p.update({"name": name, "email": email, "phone": phone, "test_date": test_date,
-                  "use_phone_as_password": upap, "password": password,
+                  "use_phone_as_password": upap, "password": password, "job_role": job_role,
                   "campaign": camp})
         parsed.append(p)
 
@@ -2145,7 +2228,7 @@ async def _validate_candidate_rows(db, records):
         valid.append({"row": rn, "name": p["name"], "email": p["email"], "phone": p["phone"],
                       "campaign_id": C.sid(camp["_id"]), "campaign_name": camp.get("name"),
                       "test_date": p["test_date"], "use_phone_as_password": p["use_phone_as_password"],
-                      "_password": p["password"],
+                      "_password": p["password"], "job_role": p.get("job_role", ""),
                       "password_masked": ("•" * 8 if p["password"] else "")})
     return valid, errors
 
@@ -2186,7 +2269,7 @@ async def import_confirm(request: Request):
     for r in valid:
         body = CandidateIn(name=r["name"], email=r["email"], phone=r["phone"], test_date=r["test_date"],
                            use_phone_as_password=r["use_phone_as_password"],
-                           password=r["_password"] or None)
+                           password=r["_password"] or None, job_role=r.get("job_role", ""))
         try:
             camp = await db.at_campaigns.find_one({"_id": C.oid(r["campaign_id"])})
             await _create_candidate(db, r["campaign_id"], body, camp.get("login_method", "password"), admin)
@@ -2233,8 +2316,8 @@ def _xlsx_response(headers, rows, filename):
 
 
 _CAND_SAMPLE = [
-    ["Arun Kumar", "arun@example.com", "9876543210", "", "Software Developer Assessment", "2026-12-10", "YES", ""],
-    ["Priya S", "priya@example.com", "9876543211", "", "Support Executive Assessment", "2026-12-10", "NO", "ExampleTemporaryPassword123!"],
+    ["Arun Kumar", "arun@example.com", "9876543210", "", "Software Developer Assessment", "2026-12-10", "YES", "", "Software Developer"],
+    ["Priya S", "priya@example.com", "9876543211", "", "Support Executive Assessment", "2026-12-10", "NO", "ExampleTemporaryPassword123!", "Support Executive"],
 ]
 _Q_SAMPLE = [
     ["MCQ", "Aptitude", "Which option is correct?", "Option A", "Option B", "Option C", "Option D", "2", "", "image-1.jpg"],

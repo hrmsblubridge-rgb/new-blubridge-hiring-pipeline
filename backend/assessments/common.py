@@ -131,6 +131,20 @@ def new_logical_id() -> str:
     return uuid.uuid4().hex
 
 
+async def resolve_campaign(db, id_or_slug: str):
+    """Resolve a campaign by Mongo ObjectId OR human-readable slug. Preserves the
+    existing ID-based links while enabling readable /assessment/{slug} URLs."""
+    if not id_or_slug:
+        return None
+    try:
+        c = await db.at_campaigns.find_one({"_id": ObjectId(str(id_or_slug))})
+        if c:
+            return c
+    except Exception:
+        pass
+    return await db.at_campaigns.find_one({"slug": str(id_or_slug).strip().lower()})
+
+
 def norm_email(v) -> str:
     return (v or "").strip().lower()
 

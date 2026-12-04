@@ -394,10 +394,16 @@ async def admin_recordings(cid: str, request: Request,
         {"campaign_id": cid, "candidate_id": candidate_id,
          "participation_number": participation_number}).to_list(1000)
     by_attempt: Dict[str, Dict[str, Any]] = {}
+    rname: Dict[str, str] = {}
     for r in recs:
         k = r.get("attempt_id") or f'pretest:{r.get("session_id")}'
+        rid = r.get("round_id")
+        if rid and rid not in rname:
+            rd = await db.at_rounds.find_one({"_id": C.oid(rid)}) if rid else None
+            rname[rid] = (rd or {}).get("name") or "Round"
         by_attempt.setdefault(k, {"attempt_id": r.get("attempt_id"),
-                                  "attempt_number": r.get("attempt_number"), "round_id": r.get("round_id"),
+                                  "attempt_number": r.get("attempt_number"), "round_id": rid,
+                                  "round_name": rname.get(rid, "Round"),
                                   "recordings": {}})
         by_attempt[k]["recordings"][r.get("recording_type")] = _rec_out(r)
     incidents = await db.at_recording_incidents.find({"campaign_id": cid}).to_list(1000)

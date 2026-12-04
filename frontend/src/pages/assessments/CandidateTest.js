@@ -128,10 +128,10 @@ export default function CandidateTest() {
                     onFillForm={() => setPhase('form')}
                     onBeginRound={(r) => { setPendingRound(r); setPhase('instructions'); }}
                     onResume={(r) => resumeRound(r)} />}
-                {phase === 'form' && <FormScreen fields={st?.form_fields || []} cax={cax} onDone={async () => { await loadState(); setPhase('flow'); }} />}
+                {phase === 'form' && <FormScreen fields={st?.form_fields || []} cax={cax} onDone={async () => { const s = await loadState(); if (s?.round && s.stage === 'round') { setPendingRound(s.round); setPhase('instructions'); } else { setPhase('flow'); } }} />}
                 {phase === 'instructions' && pendingRound && <Instructions round={pendingRound} onBegin={() => beginRound(pendingRound)} onBack={async () => { await loadState(); setPhase('flow'); }} />}
                 {phase === 'test' && attempt && <TestScreen attempt={attempt} cax={cax} rec={rec} recEnabled={recCfg.enabled} onFinished={(res) => { setResult(res); setPhase('result'); }} />}
-                {phase === 'result' && result && <ResultScreen result={result} onContinue={async () => { if (recCfg.enabled) { await rec.stop(false); setRecReady(false); } await loadState(); setPhase('flow'); }} />}
+                {phase === 'result' && result && <ResultScreen result={result} rec={rec} recEnabled={recCfg.enabled} onContinue={async () => { setRecReady(false); await loadState(); setPhase('flow'); }} />}
             </main>
         </div>
     );
@@ -151,8 +151,9 @@ function Center({ children }) {
 }
 function Header({ campaign, me, onLogout }) {
     return (
-        <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center">
-            <div><div className="font-semibold text-slate-800" data-testid="camp-name">{campaign?.name}</div>
+        <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center gap-3">
+            <img src="/blubridge-logo.png" alt="BluBridge Technologies" className="h-9 w-auto shrink-0" data-testid="brand-logo" />
+            <div className="border-l border-slate-200 pl-3"><div className="font-semibold text-slate-800" data-testid="camp-name">{campaign?.name}</div>
                 <div className="text-xs text-slate-500">{campaign?.job_role}</div></div>
             {me && <div className="ml-auto flex items-center gap-4"><span className="text-sm text-slate-600" data-testid="cand-name">{me.candidate?.name}</span>
                 <button onClick={onLogout} className="text-xs text-slate-400 hover:text-slate-600" data-testid="logout-btn">Log out</button></div>}
@@ -260,6 +261,7 @@ function LoginScreen({ campaign, campaignId, onLogin }) {
     return (
         <Center>
             <div className="bg-white border border-slate-200 rounded-2xl shadow-sm w-full max-w-sm p-8" data-testid="login-card">
+                <img src="/blubridge-logo.png" alt="BluBridge Technologies" className="h-10 w-auto mb-5" data-testid="login-logo" />
                 <h1 className="text-xl font-bold text-slate-800">{campaign?.name}</h1>
                 <p className="text-sm text-slate-500 mt-1 mb-6">Sign in to begin your assessment.</p>
                 <label className="block mb-4"><span className="text-xs font-medium text-slate-500 mb-1 block">Email</span>
@@ -371,7 +373,7 @@ function Instructions({ round, onBegin, onBack }) {
 }
 
 // ─────────────────────── Test ───────────────────────
-function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
+function TestScreen({ attempt, cax, onFinished }) {
     const [questions] = useState(attempt.questions);
     const [answers, setAnswers] = useState(() => {
         const m = {}; attempt.questions.forEach(q => { if (q.answer) m[q.q_id] = q.answer; }); return m;
@@ -380,22 +382,22 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
     const [remaining, setRemaining] = useState(attempt.remaining_seconds);
     const [saving, setSaving] = useState(false);
     const [confirmSubmit, setConfirmSubmit] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
     const aid = attempt.id;
     const roundId = attempt.round_id;
     const finishedRef = useRef(false);
     const pendingSave = useRef(Promise.resolve());
     const textTimer = useRef(null);
+    const locked = submitting || finishedRef.current;
 
     const finalize = useCallback(async (res) => {
         if (finishedRef.current) return; finishedRef.current = true;
-        // authorized lifecycle end (manual submit / timeout / inactivity / server-detected):
-        // stop & finalize the recording here so capture spans form→instructions→test→submit
-        // and never remains stuck in RECORDING.
-        if (recEnabled && rec) { try { await rec.stop(false); } catch {} }
-        // enrich with next-round info + configured message
+        // Recording is intentionally NOT stopped here — it must keep running into the
+        // thank-you / next-round page (3s final capture or 5s continuation window).
+        // ResultScreen owns stopping/finalizing the recording at the correct moment.
         try { const rr = await cax('get', `/candidate/rounds/${roundId}/result`); onFinished({ ...res, ...rr.data }); }
         catch { onFinished(res); }
-    }, [onFinished, cax, roundId, rec, recEnabled]);
+    }, [onFinished, cax, roundId]);
 
     const loadResultAndFinish = useCallback(async () => {
         try { await cax('post', `/candidate/attempts/${aid}/submit`); } catch {}
@@ -446,15 +448,23 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
         pendingSave.current = p;
         return p;
     };
-    const setMcq = (q, opt) => { const a = { selected_option_id: opt }; setAnswers({ ...answers, [q.q_id]: a }); save(q.q_id, a); };
+    const setMcq = (q, opt) => { if (locked) return; const a = { selected_option_id: opt }; setAnswers({ ...answers, [q.q_id]: a }); save(q.q_id, a); };
     const setText = (q, text) => {
+        if (locked) return;
         setAnswers({ ...answers, [q.q_id]: { text } });
         if (textTimer.current) clearTimeout(textTimer.current);
         textTimer.current = setTimeout(() => save(q.q_id, { text }), 500);
     };
-    const blurText = (q) => { if (textTimer.current) clearTimeout(textTimer.current); const a = answers[q.q_id]; if (a) save(q.q_id, { text: a.text }); };
+    const blurText = (q) => { if (locked) return; if (textTimer.current) clearTimeout(textTimer.current); const a = answers[q.q_id]; if (a) save(q.q_id, { text: a.text }); };
 
-    const [submitting, setSubmitting] = useState(false);
+    // after submission begins, block Enter / keyboard-triggered duplicate submits
+    useEffect(() => {
+        if (!submitting) return;
+        const onKey = (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } };
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
+    }, [submitting]);
+
     const submit = async () => {
         if (submitting || finishedRef.current) return;
         setSubmitting(true);
@@ -462,6 +472,7 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
         // flush the current question's text answer, then await any in-flight save
         if (q.type !== 'mcq' && answers[q.q_id]) { await save(q.q_id, { text: answers[q.q_id].text }); }
         try { await pendingSave.current; } catch {}
+        // one idempotent submission request; recording keeps running into the result page
         try { await cax('post', `/candidate/attempts/${aid}/submit`); finalize({ status: 'submitted' }); }
         catch (e) { toast.error('Submit failed'); setSubmitting(false); }
     };
@@ -493,8 +504,8 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
                         {q.options.map(o => {
                             const sel = answers[q.q_id]?.selected_option_id === o.id;
                             return (
-                                <button key={o.id} onClick={() => setMcq(q, o.id)} data-testid={`option-${o.id}`}
-                                    className={`w-full text-left px-4 py-3 rounded-lg border transition-colors flex items-center gap-3 ${sel ? 'border-indigo-500 bg-indigo-50' : 'border-slate-200 hover:border-slate-300'}`}>
+                                <button key={o.id} onClick={() => setMcq(q, o.id)} disabled={locked} data-testid={`option-${o.id}`}
+                                    className={`w-full text-left px-4 py-3 rounded-lg border transition-colors flex items-center gap-3 disabled:opacity-60 disabled:cursor-not-allowed ${sel ? 'border-indigo-500 bg-indigo-50' : 'border-slate-200 hover:border-slate-300'}`}>
                                     <span className={`w-5 h-5 rounded-full border-2 shrink-0 ${sel ? 'border-indigo-500 bg-indigo-500' : 'border-slate-300'}`} />
                                     <span className="text-sm text-slate-700">{o.text}</span>
                                 </button>
@@ -503,17 +514,17 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
                     </div>
                 ) : (
                     q.type === 'long_text'
-                        ? <textarea className="w-full border border-slate-300 rounded-lg p-3 text-sm outline-none focus:border-indigo-500" rows={5} data-testid="text-answer" value={answers[q.q_id]?.text || ''} onChange={e => setText(q, e.target.value)} onBlur={() => blurText(q)} />
-                        : <input className="w-full border border-slate-300 rounded-lg p-3 text-sm outline-none focus:border-indigo-500" data-testid="text-answer" value={answers[q.q_id]?.text || ''} onChange={e => setText(q, e.target.value)} onBlur={() => blurText(q)} />
+                        ? <textarea className="w-full border border-slate-300 rounded-lg p-3 text-sm outline-none focus:border-indigo-500 disabled:opacity-60 disabled:bg-slate-50" rows={5} disabled={locked} data-testid="text-answer" value={answers[q.q_id]?.text || ''} onChange={e => setText(q, e.target.value)} onBlur={() => blurText(q)} />
+                        : <input className="w-full border border-slate-300 rounded-lg p-3 text-sm outline-none focus:border-indigo-500 disabled:opacity-60 disabled:bg-slate-50" disabled={locked} data-testid="text-answer" value={answers[q.q_id]?.text || ''} onChange={e => setText(q, e.target.value)} onBlur={() => blurText(q)} />
                 )}
             </div>
 
             <div className="flex items-center justify-between mt-5">
-                <button onClick={() => setIdx(i => Math.max(0, i - 1))} disabled={idx === 0} data-testid="prev-btn"
+                <button onClick={() => setIdx(i => Math.max(0, i - 1))} disabled={idx === 0 || locked} data-testid="prev-btn"
                     className="flex items-center gap-1 px-4 py-2.5 rounded-lg border border-slate-300 text-sm font-medium text-slate-600 disabled:opacity-40 bg-white"><CaretLeft size={15} /> Previous</button>
                 {idx < questions.length - 1
-                    ? <button onClick={() => setIdx(i => Math.min(questions.length - 1, i + 1))} data-testid="next-btn" className="flex items-center gap-1 px-5 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-medium">Next <CaretRight size={15} /></button>
-                    : <button onClick={() => setConfirmSubmit(true)} data-testid="submit-test-btn" className="px-6 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">Submit Test</button>}
+                    ? <button onClick={() => setIdx(i => Math.min(questions.length - 1, i + 1))} disabled={locked} data-testid="next-btn" className="flex items-center gap-1 px-5 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-medium disabled:opacity-40">Next <CaretRight size={15} /></button>
+                    : <button onClick={() => setConfirmSubmit(true)} disabled={locked} data-testid="submit-test-btn" className="px-6 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-50">Submit Test</button>}
             </div>
 
             {confirmSubmit && (
@@ -528,8 +539,18 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
                         <p className="text-sm text-slate-500 mb-5">You cannot change answers after submitting.</p>
                         <div className="flex gap-3">
                             <button onClick={submit} disabled={submitting} data-testid="confirm-submit-yes" className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-medium text-sm disabled:opacity-60">{submitting ? 'Submitting…' : 'Submit'}</button>
-                            <button onClick={() => setConfirmSubmit(false)} className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm">Keep going</button>
+                            <button onClick={() => setConfirmSubmit(false)} disabled={submitting} data-testid="keep-going-btn" className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm disabled:opacity-50 text-slate-700">Keep going</button>
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {submitting && (
+                <div className="fixed inset-0 z-[60] flex items-center justify-center bg-white/85 backdrop-blur-sm" data-testid="submitting-overlay">
+                    <div className="text-center">
+                        <div className="mx-auto mb-4 h-10 w-10 rounded-full border-4 border-slate-200 border-t-emerald-600 animate-spin" />
+                        <p className="text-sm font-medium text-slate-700">Submitting your assessment…</p>
+                        <p className="text-xs text-slate-500 mt-1">Please don't close this window. Recording continues until the confirmation page.</p>
                     </div>
                 </div>
             )}
@@ -537,17 +558,51 @@ function TestScreen({ attempt, cax, onFinished, rec, recEnabled }) {
     );
 }
 
-// ─────────────────────── Result ───────────────────────
-function ResultScreen({ result, onContinue }) {
+// ─────────────────────── Result (thank-you / next-round) ───────────────────────
+function ResultScreen({ result, rec, recEnabled, onContinue }) {
     const [busy, setBusy] = useState(false);
-    const go = async () => { setBusy(true); try { await onContinue(); } finally { setBusy(false); } };
+    const stoppedRef = useRef(false);
+    const hasNext = !!result.has_next_round;
+    const windowSecs = hasNext ? 5 : 3;   // 5s next-round continuation window, else 3s final capture
+    const [left, setLeft] = useState(recEnabled ? windowSecs : 0);
+
+    const stopRecording = useCallback(async () => {
+        if (!recEnabled || stoppedRef.current) return;
+        stoppedRef.current = true;
+        try { await rec.stop(false); } catch {}
+    }, [recEnabled, rec]);
+
+    // Keep capturing after the page has visibly rendered: 3 extra seconds on the final
+    // thank-you page, or during the fixed 5-second next-round continuation window. Then
+    // stop & finalize THIS round's recording. (Not exam time; does not start any timer.)
+    useEffect(() => {
+        if (!recEnabled) return;
+        setLeft(windowSecs);
+        const iv = setInterval(() => setLeft(s => (s > 1 ? s - 1 : 0)), 1000);
+        const to = setTimeout(() => { clearInterval(iv); stopRecording(); }, windowSecs * 1000);
+        return () => { clearInterval(iv); clearTimeout(to); };
+    }, [recEnabled, windowSecs, stopRecording]);
+
+    const go = async () => {
+        setBusy(true);
+        // continuing: close THIS round's recording now, then the next round opens a fresh,
+        // separate recording session (permissions re-verified by the recording gate).
+        await stopRecording();
+        try { await onContinue(); } finally { setBusy(false); }
+    };
+
     return (
         <div className="bg-white border border-slate-200 rounded-xl p-8 text-center" data-testid="result-screen">
             <CheckCircle size={56} className="mx-auto text-emerald-500 mb-4" weight="fill" />
-            <h2 className="text-xl font-bold text-slate-800">Round Complete</h2>
+            <h2 className="text-xl font-bold text-slate-800">{hasNext ? 'Round Complete' : 'Assessment Complete'}</h2>
             <p className="text-sm text-slate-600 mt-4 max-w-md mx-auto" data-testid="result-message">{result.message || 'Thank you for completing your assessment. Your responses have been submitted successfully.'}</p>
+            {recEnabled && left > 0 && (
+                <p className="text-xs text-slate-400 mt-3" data-testid="rec-window-note">
+                    {hasNext ? `Recording continues — you have ${left}s to continue straight into the next round.` : `Finalizing your recording… (${left}s)`}
+                </p>
+            )}
             <div className="mt-8">
-                {result.has_next_round
+                {hasNext
                     ? <button onClick={go} disabled={busy} data-testid="continue-next-round" className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm disabled:opacity-60">{busy ? 'Loading…' : (result.continue_label || 'Continue to Next Round')}</button>
                     : <button onClick={go} disabled={busy} data-testid="back-to-dashboard" className="px-6 py-3 bg-slate-800 hover:bg-slate-900 text-white rounded-lg font-medium text-sm disabled:opacity-60">{busy ? 'Loading…' : (result.final_label || 'Finish')}</button>}
             </div>

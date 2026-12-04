@@ -100,3 +100,56 @@ the tmpfs snapshot.
 
 NOT verified (needs human): real interactive Chrome permission prompts and onstop auto-restart in a
 real browser; media visibly spanning form→test — the automated harness cannot grant capture prompts.
+
+## 2026-12-04 — Combined correction (perf, submit-lock, recording windows, logo, job role, slug, contrast)
+
+Correction 1 — faster form Continue: after the registration form the candidate now goes
+straight to the round Instructions (one state load, no intermediate "Start Round" hop); the
+Continue button shows a loading state and is disabled against double-clicks; recording stays
+active across the transition (gate runs before the form).
+
+Correction 2 — faster submit + full action locking (CandidateTest.js): one idempotent submit
+request; a SUBMITTING overlay ("Submitting your assessment…"); Submit, Keep going, Previous,
+Next, option buttons and answer inputs all disabled once submission starts; Enter key blocked
+during submit. Backend already atomic/idempotent — TESTED (jobrole_slug suite): duplicate submit
+is a no-op, no duplicate scoring, answers frozen (409) after finalize, form submit idempotent.
+
+Correction 3 — final recording lifecycle (CandidateTest.js + recording.py): recording is NO
+LONGER stopped at submit. ResultScreen keeps capturing and then stops & finalizes THIS round's
+session — 3s on the final thank-you page, or during a fixed 5s next-round continuation window
+(not exam time; starts no timer). Continuing closes round N and the next round opens a fresh,
+separate session via the recording gate. Per-round separate sessions + round-scoped R2 object
+keys (assessments/{campaign}/{participation}/{round}/{session}/{type}/chunk_*) mean no segment is
+shared across rounds. Backend reconciliation, verified COMPLETE/PARTIAL/FAILED, anti-resurrection
+and assembled playback all retained — recording suite 35/35 on real R2. The 3s/5s timing is
+front-end only and needs real-browser verification.
+
+Correction 4 — BluBridge logo (/blubridge-logo.png) in the candidate Header (shown on permission,
+form, instructions, test, next-round and thank-you screens) and on the login card.
+
+Correction 5 — candidate Job Role (admin.py + AssessmentsHub.js): optional field on manual Add /
+Edit, CSV & XLSX import, both sample templates (job_role column), candidate list (column + search +
+?job_role filter) and results-consolidated (filter + existing Job Role export column). Validated
+against the Hiring Website catalog (bb_job_roles, case-insensitive) — unrecognized roles raise a
+row-specific error; blank is allowed; empty catalog accepts free text. TESTED 26/26.
+
+Correction 6 — auto-generated campaign URL slug (admin.py + common.py + AssessmentsHub.js):
+lowercase, hyphenated, uniqueness-checked; editable by admin; never silently changed on a name
+edit; candidate public endpoints resolve a slug OR an ObjectId so {PUBLIC_BASE_URL}/assessment/{slug}
+works while old ID links still work; Copy Link button + slug shown in the campaign form and list.
+TESTED (slug generation, uniqueness, no-auto-change, admin edit, slug login, old-id compat).
+
+Correction 7 — contrast: available-round chips are now solid indigo with white text and selected-
+round labels are zinc-100 (was near-white on light). Candidate screens use dark-on-light.
+
+Correction 11 — admin recordings now return + display the round name per group
+("Round · Attempt #N"); the player streams all segments and shows real duration + verified/total
+segments (covered by recording suite 35/35).
+
+Tests: jobrole_slug 26/26, recording 35/35 (real R2), seq 34/34, stage1 17/17. Frontend compiles.
+RECORDING_ENABLED restored to false (fail-closed) in .env and the tmpfs snapshot. Dev DB
+hiring_ai_testing only; hr_analytics untouched; no deploy; no live messaging.
+
+NOT verified in-tool: interactive Chrome capture of the candidate screens (logo, submit overlay,
+3s/5s recording windows) — the automation browser is flagged as a bot by the app's analytics and
+showed a persistent "Loading…"; recommend a manual Chrome pass.

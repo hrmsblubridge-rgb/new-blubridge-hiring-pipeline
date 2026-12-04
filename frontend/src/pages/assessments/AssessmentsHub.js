@@ -62,7 +62,7 @@ function CampaignsTab() {
     }, []);
     useEffect(() => { load(); }, [load]);
     const setStatus = async (id, status) => { try { await ax.post(`/campaigns/${id}/status`, { status }); toast.success(status); load(); } catch (e) { err(e); } };
-    const copyLink = (id) => { const url = `${window.location.origin}/assessment/${id}`; navigator.clipboard.writeText(url).then(() => toast.success('Candidate link copied')).catch(() => toast.message(url)); };
+    const copyLink = (c) => { const url = `${window.location.origin}/assessment/${c.slug || c.id}`; navigator.clipboard.writeText(url).then(() => toast.success('Candidate link copied')).catch(() => toast.message(url)); };
     const STAT = [['campaigns', 'Campaigns'], ['candidates', 'Candidates'], ['completed_attempts', 'Completed'], ['incidents', 'Incidents']];
     return (
         <div>
@@ -81,14 +81,14 @@ function CampaignsTab() {
                             <span className="font-medium">{c.name}</span>
                             <span className={`px-2 py-0.5 text-[10px] uppercase font-semibold rounded ${STATUS[c.status] || STATUS.draft}`} data-testid={`campaign-status-${c.id}`}>{c.status}</span>
                             <div className="ml-auto flex gap-2">
-                                <button onClick={() => copyLink(c.id)} data-testid={`copy-link-${c.id}`} className="flex items-center gap-1 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs"><Copy size={13} /> Link</button>
+                                <button onClick={() => copyLink(c)} data-testid={`copy-link-${c.id}`} className="flex items-center gap-1 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs"><Copy size={13} /> Link</button>
                                 <button onClick={() => setEditing(c)} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">Edit</button>
                                 {c.status !== 'published' && <button onClick={() => setStatus(c.id, 'published')} data-testid={`publish-campaign-${c.id}`} className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 rounded text-xs font-medium">Publish</button>}
                                 {c.status === 'published' && <button onClick={() => setStatus(c.id, 'paused')} className="px-3 py-1.5 bg-amber-700 hover:bg-amber-600 rounded text-xs">Pause</button>}
                                 {c.status === 'paused' && <button onClick={() => setStatus(c.id, 'published')} className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 rounded text-xs">Resume</button>}
                             </div>
                         </div>
-                        <div className="text-xs text-zinc-500 mt-2 flex gap-4 flex-wrap"><span>{c.job_role || 'No role'}</span><span>{c.login_method} login</span><span>{c.round_count} rounds</span><span>{c.candidate_count} candidates</span></div>
+                        <div className="text-xs text-zinc-500 mt-2 flex gap-4 flex-wrap"><span>{c.job_role || 'No role'}</span><span>{c.login_method} login</span><span>{c.round_count} rounds</span><span>{c.candidate_count} candidates</span>{c.slug && <span className="text-zinc-400">/assessment/{c.slug}</span>}</div>
                     </div>))}
                 </div>
             )}
@@ -114,8 +114,12 @@ function CampaignModal({ campaign, onClose }) {
         <Modal title={f.id ? 'Edit Campaign' : 'New Campaign'} onClose={onClose} wide>
             <div className="grid grid-cols-2 gap-4">
                 <Field label="Campaign Name *"><input className={inp} data-testid="campaign-name-input" value={f.name} onChange={e => up('name', e.target.value)} /></Field>
-                <Field label="Job Role"><input className={inp} value={f.job_role} onChange={e => up('job_role', e.target.value)} /></Field>
+                <Field label="Job Role"><input className={inp} value={f.job_role} onChange={e => up('job_role', e.target.value)} placeholder="Must match a Hiring Website job role" /></Field>
             </div>
+            {f.id && <Field label="Candidate URL Slug"><div className="flex gap-2 items-center">
+                <input className={inp} data-testid="campaign-slug-input" value={f.slug || ''} onChange={e => up('slug', e.target.value)} placeholder="auto-generated from name" />
+                <button type="button" onClick={() => { const url = `${window.location.origin}/assessment/${f.slug || f.id}`; navigator.clipboard.writeText(url).then(() => toast.success('Link copied')).catch(() => toast.message(url)); }} data-testid="campaign-copy-link" className="px-3 py-2 bg-zinc-800 hover:bg-zinc-700 rounded text-xs whitespace-nowrap flex items-center gap-1"><Copy size={13} /> Copy Link</button>
+            </div><p className="text-[11px] text-zinc-500 mt-1">{window.location.origin}/assessment/{f.slug || f.id}</p></Field>}
             <Field label="Description"><textarea className={inp} rows={2} value={f.description} onChange={e => up('description', e.target.value)} /></Field>
             <Field label="Candidate Login Method"><select className={inp} data-testid="campaign-login-select" value={f.login_method} onChange={e => up('login_method', e.target.value)}>
                 <option value="password">Email + Unique Password</option><option value="phone">Email + Registered Phone</option><option value="otp">Email + OTP (mocked)</option></select></Field>
@@ -124,7 +128,7 @@ function CampaignModal({ campaign, onClose }) {
                 <div className="border border-zinc-800 rounded-lg p-3 mb-3" data-testid="selected-rounds">
                     {f.round_ids.length === 0 ? <p className="text-xs text-zinc-600">None selected.</p> :
                         f.round_ids.map((rid, i) => (<div key={rid} className="flex items-center gap-2 py-1">
-                            <span className="text-xs text-zinc-500 w-5">{i + 1}.</span><span className="text-sm flex-1">{nameOf(rid)}</span>
+                            <span className="text-xs text-zinc-500 w-5">{i + 1}.</span><span className="text-sm flex-1 text-zinc-100">{nameOf(rid)}</span>
                             <button onClick={() => move(i, -1)} className="p-1 text-zinc-500 hover:text-white"><CaretUp size={14} /></button>
                             <button onClick={() => move(i, 1)} className="p-1 text-zinc-500 hover:text-white"><CaretDown size={14} /></button>
                             <button onClick={() => toggle(rid)} className="p-1 text-zinc-500 hover:text-rose-400"><X size={14} /></button></div>))}
@@ -132,7 +136,7 @@ function CampaignModal({ campaign, onClose }) {
                 <span className="text-xs text-zinc-500 mb-1.5 block">Available published rounds (click to add):</span>
                 <div className="flex flex-wrap gap-2" data-testid="available-rounds">
                     {avail.filter(r => !f.round_ids.includes(r.id)).map(r => (
-                        <button key={r.id} onClick={() => toggle(r.id)} data-testid={`avail-round-${r.id}`} className="px-3 py-1.5 bg-zinc-800 hover:bg-indigo-700 rounded text-xs">+ {r.name} ({r.question_count}q)</button>))}
+                        <button key={r.id} onClick={() => toggle(r.id)} data-testid={`avail-round-${r.id}`} className="px-3 py-1.5 bg-indigo-700 hover:bg-indigo-600 text-white rounded text-xs">+ {r.name} ({r.question_count}q)</button>))}
                     {avail.length === 0 && !loadingAvail && <p className="text-xs text-zinc-600">No published rounds yet — create & publish rounds in "Create Rounds".</p>}
                     {loadingAvail && <p className="text-xs text-zinc-500">Loading rounds…</p>}
                 </div>
@@ -209,7 +213,7 @@ function CandidatesTab() {
                     <button onClick={() => setAdd(true)} data-testid="add-candidate-btn" className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded text-sm font-medium flex items-center gap-1"><Plus size={14} /> Add Candidate</button></div>}
             </div>
             {cid && <div className="flex gap-2 mb-4 flex-wrap items-center">
-                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone" value={qInput} data-testid="cand-search" onChange={e => setQInput(e.target.value)} /></div>
+                <div className="relative"><MagnifyingGlass size={14} className="absolute left-2.5 top-2.5 text-zinc-500" /><input className={inp.replace('w-full', '') + ' pl-8 w-56'} placeholder="Search name / email / phone / role" value={qInput} data-testid="cand-search" onChange={e => setQInput(e.target.value)} /></div>
                 <select className={inp.replace('w-full', '') + ' w-44'} value={statusF} data-testid="cand-status-filter" onChange={e => setStatusF(e.target.value)}>
                     <option value="">All candidates</option><option value="attended">Attended</option><option value="not_attended">Not attended</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select>
                 <label className="text-xs text-zinc-500 flex items-center gap-1">From <input type="date" className={inp.replace('w-full', '') + ' w-36'} value={dateFrom} data-testid="cand-date-from" onChange={e => setDateFrom(e.target.value)} /></label>
@@ -221,9 +225,10 @@ function CandidatesTab() {
             {!cid ? <div className="text-center py-16 text-zinc-600">Pick a campaign to manage its candidates.</div> :
                 list.length === 0 ? <div className="text-center py-16 text-zinc-600">No candidates found.</div> : (
                 <div className="overflow-x-auto"><table className="w-full text-sm" data-testid="candidates-table">
-                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Login</th><th className="pr-4">Test Date (IST)</th><th className="pr-4">Status</th><th></th></tr></thead>
+                    <thead><tr className="text-left text-xs text-zinc-500 border-b border-zinc-800"><th className="py-2 pr-4">Name</th><th className="pr-4">Email</th><th className="pr-4">Job Role</th><th className="pr-4">Login</th><th className="pr-4">Test Date (IST)</th><th className="pr-4">Status</th><th></th></tr></thead>
                     <tbody>{list.map(c => (<tr key={c.id} className="border-b border-zinc-900" data-testid={`candidate-${c.id}`}>
                         <td className="py-2.5 pr-4">{c.name}{c.archived && <span className="ml-2 text-[10px] text-zinc-500">(archived)</span>}</td><td className="pr-4 text-zinc-400">{c.email}</td>
+                        <td className="pr-4 text-zinc-300" data-testid={`cand-role-${c.id}`}>{c.job_role || <span className="text-zinc-600">—</span>}</td>
                         <td className="pr-4 text-xs text-zinc-400">{c.use_phone_as_password === true ? 'Phone' : c.use_phone_as_password === false ? 'Password' : 'Default'}</td>
                         <td className="pr-4"><input key={`td-${c.id}-${c.test_date || ''}`} type="date" defaultValue={c.test_date || ''} data-testid={`test-date-${c.id}`} onBlur={e => { if (e.target.value && e.target.value !== (c.test_date || '')) setDate(c.id, e.target.value); }} className={inp + ' !py-1 !px-2 w-40'} /></td>
                         <td className="pr-4 text-xs">{c.attended ? <span className="text-emerald-400">{c.status}</span> : <span className="text-zinc-500">not attended</span>}</td>
@@ -270,6 +275,7 @@ function AddCandidate({ cid, onClose, onCred }) {
                 {campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select></Field>
         <Field label="Candidate Name *"><input className={inp} data-testid="cand-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+        <Field label="Job Role"><input className={inp} data-testid="cand-job-role" value={f.job_role} onChange={e => setF({ ...f, job_role: e.target.value })} placeholder="Must match a Hiring Website job role (optional)" /></Field>
         <Field label="Email Address *"><input className={inp} data-testid="cand-email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
         <Field label="Registered Phone Number *"><input className={inp} data-testid="cand-phone" value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
         <Field label="Assigned Test Date (IST) *"><input type="date" className={inp} data-testid="cand-test-date" value={f.test_date} onChange={e => setF({ ...f, test_date: e.target.value })} /></Field>
@@ -288,12 +294,13 @@ function AddCandidate({ cid, onClose, onCred }) {
 }
 
 function EditCandidate({ cand, onClose }) {
-    const [f, setF] = useState({ name: cand.name || '', email: cand.email || '', phone: cand.phone || '', test_date: cand.test_date || '', use_phone_as_password: cand.use_phone_as_password, password: '' });
+    const [f, setF] = useState({ name: cand.name || '', email: cand.email || '', phone: cand.phone || '', job_role: cand.job_role || '', test_date: cand.test_date || '', use_phone_as_password: cand.use_phone_as_password, password: '' });
     const save = async () => {
         try { await ax.patch(`/candidates/${cand.id}`, f); toast.success('Saved'); onClose(); } catch (e) { err(e); }
     };
     return (<Modal title={`Edit · ${cand.name}`} onClose={onClose}>
         <Field label="Name"><input className={inp} data-testid="edit-name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+        <Field label="Job Role"><input className={inp} data-testid="edit-job-role" value={f.job_role} onChange={e => setF({ ...f, job_role: e.target.value })} placeholder="Must match a Hiring Website job role (optional)" /></Field>
         <Field label="Email"><input className={inp} value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></Field>
         <Field label="Phone"><input className={inp} value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
         <Field label="Test Date (IST)"><input type="date" className={inp} data-testid="edit-test-date" value={f.test_date} onChange={e => setF({ ...f, test_date: e.target.value })} /></Field>
@@ -617,7 +624,7 @@ function RecordingsPanel({ cid, candidateId, participationNumber }) {
         </div>
         {!data.attempts.length && <div className="text-xs text-zinc-500" data-testid="recordings-empty">No recordings for this participation.</div>}
         {data.attempts.map((at, i) => (<div key={i} className="bg-zinc-900 border border-zinc-800 rounded p-2.5 mb-2">
-            <div className="text-xs text-zinc-400 mb-1">{at.attempt_id ? `Attempt #${at.attempt_number || 1}` : 'Pre-test session'}</div>
+            <div className="text-xs text-zinc-400 mb-1">{at.round_name ? `${at.round_name} · ` : ''}{at.attempt_id ? `Attempt #${at.attempt_number || 1}` : 'Pre-test session'}</div>
             <div className="grid grid-cols-2 gap-3">
                 <div><div className="text-[11px] text-zinc-500 mb-0.5">Screen</div><Rec r={at.recordings.screen} title={`screen_attempt${at.attempt_number || 1}`} /></div>
                 <div><div className="text-[11px] text-zinc-500 mb-0.5">Camera + Microphone</div><Rec r={at.recordings.camera} title={`camera_attempt${at.attempt_number || 1}`} /></div>
