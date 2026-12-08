@@ -1,0 +1,30 @@
+{
+  "summary": "Stage 3 Team Score Single Employee Details popup tested end-to-end on dev DB hiring_ai_testing (Playwright UI plus read-only API checks). Every requested behaviour passed. Clicking a row opens ts-detail-modal with the name and an Active status chip. Select, Status, Edit and Delete each perform only their own action and do not open the popup. All 4 tabs render with no page errors. Field Values shows the 6 active fields, 'Not Provided' for missing values, and a Historical / Inactive section for archived-field values. Round Scores shows score / original versioned max (pct), N/A for missing rounds, and a real 0 as '0 / 10 (0%)', not N/A. Adhitya Charan R3 - ML shows 2 correction entries (22→24 'Bonus for optional task', 15→22 'Re-evaluated after moderation', Admin User, date). Analytics shows employee avg 88.3%, Business Team avg 78.5% (recomputed and matches), 3 per-round comparison bars, and the 'recorded scores only ... not a ranking' text. An employee with no scores shows the empty-state message. Close returns to the table, and Edit in the popup opens the Edit Employee modal pre-filled.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Detail popup - Field Values", "issues": ["'Not Provided' uses text-slate-300 on white, which is very low contrast. Suggest text-slate-400 italic."]},
+      {"screen": "Detail popup - Round Scores history", "issues": ["History entries show only the date (fmtDate drops the time) even though a full ISO timestamp is available. Two same-day corrections look identical in time. Suggest showing date plus HH:MM."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_team_score_stage3_detail.py", "/app/backend/tests/setup_stage3_detail_ui.py", "/app/test_reports/pytest/stage3_detail.xml"],
+  "action_items": [
+    "Optional: show the time (HH:MM) in score-change history timestamps",
+    "Optional: raise the contrast of the 'Not Provided' label"
+  ],
+  "critical_code_review_comments": [
+    "EmployeeDetailModal useEffect depends on onClose, which the parent passes as a new inline arrow on every render. Any re-render of TeamScore while the popup is open (for example a reload) refetches all 3 endpoints. Wrap it in useCallback or drop it from the deps.",
+    "KV 'empty' check misses empty arrays, so a multiselect saved as [] shows '–' instead of 'Not Provided'. A checkbox field with value false also shows '–'.",
+    "Backend team_comparison only counts peer scores that have a stored max_score. The employee's own percentage falls back to the round's current max. Legacy scores with no stored max are therefore counted for the employee but left out of the team average.",
+    "Overview 'Total Recorded' adds up raw scores across rounds with different max scores. This is acceptable, but a denominator (e.g. 81 / 90) would make it clearer.",
+    "TeamScore.js is 895 lines and team_score.py is 2034 lines. Consider splitting EmployeeDetailModal into its own file."
+  ],
+  "updated_files": ["/app/backend/tests/test_team_score_stage3_detail.py", "/app/backend/tests/setup_stage3_detail_ui.py"],
+  "success_rate": {"backend": "100% (5/5 read-only API checks)", "frontend": "100%"},
+  "seed_data_creation": "Created temporarily and then removed: TEST_Zero Emp (R1=0, archived-field value), TEST_Empty Emp (no scores), and field TEST_HistField (archived). Removed by id: employees via the API; the field def, its 2 config_history rows and 1 score_audit row via direct deletes filtered by id. Seed data was not touched.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login is POST /api/login {username:'Admin User', password:'Admin User'} (cookie). Seed: 10 employees and 5 rounds; first employee Adhitya Charan id 6b17f560008e35ac77d84ee7 has 2 R3 - ML audit corrections. The seed has no real-0, no-score or archived-field cases. Use tests/setup_stage3_detail_ui.py to create them (the cleanup arg deletes the employees; the field def has to be removed by field_id with a direct DB delete because there is no field DELETE endpoint)."
+}
