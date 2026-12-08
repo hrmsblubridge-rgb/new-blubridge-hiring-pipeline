@@ -1803,6 +1803,37 @@ async def get_employee_detail(emp_id: str, request: Request):
         "total_recorded": round(total, 2),
         "avg_percentage": round(pct_sum / pct_cnt, 1) if pct_cnt else None,
         "recorded_rounds": pct_cnt}
+    # iter180 — fair team comparison: recorded scores only, no ranking.
+    team = emp.get("team")
+    team_cmp = {"team": team, "team_avg_percentage": None,
+                "team_size_with_scores": 0, "per_round": [],
+                "basis": "Averages use recorded scores only; missing rounds are excluded."}
+    if team:
+        peers = await _db.ts_employees.find({"team": team}).to_list(None)
+        peer_avgs, round_pct = [], {}
+        for p in peers:
+            ps = p.get("scores") or {}
+            pcs = [ps[rid]["score"] / ps[rid]["max_score"] * 100
+                   for rid in ps
+                   if ps[rid].get("score") is not None and ps[rid].get("max_score")]
+            if pcs:
+                peer_avgs.append(sum(pcs) / len(pcs))
+            for rid in ps:
+                s = ps[rid]
+                if s.get("score") is not None and s.get("max_score"):
+                    round_pct.setdefault(rid, []).append(s["score"] / s["max_score"] * 100)
+        team_cmp["team_size_with_scores"] = len(peer_avgs)
+        if peer_avgs:
+            team_cmp["team_avg_percentage"] = round(sum(peer_avgs) / len(peer_avgs), 1)
+        for d in detail:
+            if d["percentage"] is None:
+                continue
+            tp = round_pct.get(d["round_id"])
+            team_cmp["per_round"].append({
+                "round_id": d["round_id"], "round_name": d["round_name"],
+                "employee_percentage": d["percentage"],
+                "team_avg_percentage": round(sum(tp) / len(tp), 1) if tp else None})
+    out["team_comparison"] = team_cmp
     return out
 
 
