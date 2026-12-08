@@ -1,0 +1,36 @@
+{
+  "summary": "Stage 4 Team Score frontend E2E (dev DB hiring_ai_testing) via Playwright at 1920x1080. Exact spec example reproduced with 3 TEST_ employees created via the Add Employee UI: TEST_Emp1 R1=7,R2=0,R4=30; TEST_Emp2 R1=5,R2=15,R3=20; TEST_Emp3 R1=9,R2=18,R4=20. Compare Emp1+Emp2 shows exactly R1,R2,R3,R4 (R5 left out); Emp1 R3 = N/A and Emp2 R4 = N/A in both the chart (bar-na markers) and the table; the real zero R2=0 shows as 0/20 and 0% with a bar, not N/A. Raw view shows score/max and normalized view shows % (70/0/N/A/75 vs 50/75/66.7/N/A). Summary cards: avg 48.3% / 63.9%, totals 37 / 40, 3 rounds each. Different coverage shows ts-compare-no-ranking. Adding Emp3 via ts-compare-add gives 3 cards and 3 table columns. Removing Emp2 brings it back to 2, the remove buttons disappear at 2, and with identical R1/R2/R4 coverage ts-compare-ranking shows '1. TEST_Emp3 (76.7%) · 2. TEST_Emp1 (48.3%)'. An inactive round with historical scores (R4 deactivated) stays in the comparison tagged '(inactive)'. Export CSV/XLSX both download: active custom-field and round columns are included, cells look like '7/10 (70.00%)', and N/A is used for missing scores. Regression: Select/Status/Actions/Team/Name stay frozen (x positions did not change after horizontal scroll), with Actions third. The detail modal's 4 tabs all render. Add Employee and Edit Employee (role persisted) work. Field cgpa deactivate removes its column and reactivate brings it back. Round R4 deactivate removes its column and restore brings it back. Search, team, status and role filters plus Apply/Reset, and pagination (10/page, 2 pages, next/prev), all work. All TEST_ employees deleted by id. R4 and cgpa were restored to active (they are seed config).",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Export", "issue": "The UI has no control for the historical export option (backend supports ?historical=1) or the template download (?template=1). handleExport only sends fmt, so the spec's 'historical export option' can't be reached from the UI.", "affected_selectors": ["ts-export-csv", "ts-export-xlsx"]},
+      {"flow": "Export", "issue": "Export ignores the filters currently applied (search/team/status/role are not passed). The backend /export also has no 'team' query param. The user always gets the full dataset even when the table is filtered.", "affected_selectors": ["ts-export-csv"]},
+      {"flow": "Edit Employee scores", "issue": "Removing a round-score row (X) in Edit Employee does not clear that recorded score. PUT only applies the scores that are sent, so a recorded score can't be cleared to N/A from the UI.", "affected_selectors": ["ts-emp-score-row-*"]}
+    ],
+    "design_issues": [
+      {"screen": "Compare modal", "issues": ["The N/A marker in the bar chart is text-slate-300 at 10px on bg-slate-50, which is barely visible. Use slate-400/500 or a dashed placeholder.", "Raw-mode bar labels show only the score (e.g. '7') without /max, while the table shows 7/10. Minor inconsistency."]},
+      {"screen": "Team Score action bar", "issues": ["The disabled 'Compare Selected' button (slate-800 at opacity-40) renders as a grey block with almost unreadable text."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Add a 'Include historical (inactive/archived) rounds & fields' toggle, and optionally a template download, to the export UI, passing historical=1 / template=1",
+    "Pass the current filters to /export (and add a team filter param to the backend)",
+    "Optional: let Edit Employee clear a recorded score (send score:null for rows that were removed)",
+    "Raise the contrast of the compare chart N/A marker and of the disabled Compare button"
+  ],
+  "critical_code_review_comments": [
+    "ComparisonModal: summary card colour uses its index in data.employees while chart bars use ids.indexOf. This only works because the backend preserves the order of ids. Use one source for both.",
+    "ComparisonModal table: header columns come from `ids` but cells come from r.cells (backend emps). If an id was deleted or is invalid, the backend drops it and the columns no longer line up. Build the header from data.employees.",
+    "ts-compare-add only lists employees in the currently filtered table (allEmployees = filtered list), so someone outside the current filter can't be added from inside the popup.",
+    "TeamScore.js is 1033 lines; split the modals into separate files.",
+    "Line 156: the `stick` helper is dead code (`obj && string`)."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "100% of requested flows pass; 3 minor gaps"},
+  "seed_data_creation": "Created TEST_Emp1/2/3 (team TEST_Team) via the UI and deleted them by id at the end. Temporarily toggled round R4 and field cgpa to inactive and restored both to active.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login: POST /api/login {username,password}. Round ids: R1 ...ee1, R2 ...ee2, R3 ...ee3, R4 ...ee4, R5 ...ee5 (prefix 6b17f55e/f008e35ac77d84). Add Employee saves and the detail modal loads slowly (>2.5s), so wait for selectors. Detail tabs use ts-detail-tab-{overview|fields|scores|analytics}."
+}
