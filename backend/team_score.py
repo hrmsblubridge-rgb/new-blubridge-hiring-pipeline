@@ -558,50 +558,60 @@ async def deactivate_employee(emp_id: str, request: Request):
 
 # ─────────────────────── Export ──────────────────────────────────────────
 
-async def _collect_export_rows(filter_q: dict):
-    rounds = await _db.ts_rounds.find({}).sort("round_name", 1).to_list(None)
-    # iter134 — total_score may now be NULL (rounds created on import
-    # without a header total). Carry the raw value through so the
-    # header column renders "Name(NULL)" instead of guessing 0.
-    round_headers = [(r["round_name"], r.get("total_score")) for r in rounds]
-    emps = await _db.ts_employees.find(filter_q).to_list(None)
-    # Active first, separator row, then inactive — per spec.
+async def _collect_export_rows(filter_q: dict, historical: bool = False,
+                               template: bool = False):
+    # iter180 — dynamic export: base cols + active custom fields + active
+    # rounds (read from the per-round-id `scores` model, legacy round_scores
+    # as fallback). `historical=True` also includes inactive/archived fields
+    # and rounds. All cells are guarded against spreadsheet formula injection.
+    if historical:
+        rounds = await _db.ts_rounds.find({}).to_list(None)
+        field_defs = await _db.ts_field_defs.find({"status": {"$ne": "archived"}}).to_list(None)
+        hist_fields = await _db.ts_field_defs.find({"status": "archived"}).to_list(None)
+    else:
+        rounds = await _db.ts_rounds.find({"status": "active"}).to_list(None)
+        field_defs = await _db.ts_field_defs.find({"status": "active"}).to_list(None)
+        hist_fields = []
+    rounds.sort(key=lambda r: (r.get("display_order", 10 ** 9), (r.get("round_name") or "").lower()))
+    field_defs.sort(key=lambda f: f.get("display_order", 0))
+    all_fields = field_defs + hist_fields
+
+    def _safe(v):
+        s = "" if v is None else str(v)
+        return ("'" + s) if (s and s[0] in ("=", "+", "-", "@", "\t", "\r")) else s
+
+    emps = [] if template else await _db.ts_employees.find(filter_q).to_list(None)
     actives = [e for e in emps if (e.get("employee_status") or "active").lower() == "active"]
     inactives = [e for e in emps if (e.get("employee_status") or "active").lower() == "inactive"]
     actives.sort(key=lambda e: (e.get("name") or "").lower())
     inactives.sort(key=lambda e: (e.get("name") or "").lower())
-    # iter161 — Team is the authoritative Column A in the source workbook
-    # and in the Team Score UI; the export was dropping it (hardcoded base_cols
-    # started at "Name"). Restoring it here brings the exported file back in
-    # line with the Excel template and preserves the value for every employee.
+
     base_cols = ["Team", "Name", "Email ID", "LinkedIn ID", "Role", "Joining Date",
                  "College", "NIRF Rank", "Degree", "Passing Year"]
 
     def _fmt_total(ts):
-        # iter135 — Skip the trailing "(...)" suffix when total is missing
-        # so round-trip import preserves the round name verbatim.
         if ts in (None, ""):
             return None
         try:
             f = float(ts)
-            if f <= 0:
-                return None
-            return str(int(f)) if f.is_integer() else str(f)
+            return None if f <= 0 else (str(int(f)) if f.is_integer() else str(f))
         except (TypeError, ValueError):
             return str(ts)
 
-    def _header_for(rn, ts):
-        t = _fmt_total(ts)
-        return rn if t is None else f"{rn}({t})"
+    def _round_header(r):
+        t = _fmt_total(_round_current_max(r))
+        label = r.get("round_name")
+        if (r.get("status", "active")) != "active":
+            label = f"{label} [{r.get('status')}]"
+        return label if t is None else f"{label}({t})"
 
-    headers = base_cols + [_header_for(rn, ts) for rn, ts in round_headers]
+    field_headers = [f.get("label") for f in all_fields]
+    round_headers = [_round_header(r) for r in rounds]
+    headers = base_cols + field_headers + round_headers
 
     def _fmt_cell(score, total):
-        """iter134 — Export cells now mirror the Team Score table:
-        `score/total (pct%)`, raw score when total missing,
-        and "-" when employee has no score."""
         if score in (None, ""):
-            return "-"
+            return "N/A"
         try:
             s = float(score)
         except (TypeError, ValueError):
@@ -611,34 +621,53 @@ async def _collect_export_rows(filter_q: dict):
             return s_str
         try:
             t = float(total)
-            pct = (s / t) * 100
             t_str = str(int(t)) if t.is_integer() else str(t)
-            return f"{s_str}/{t_str} ({pct:.2f}%)"
+            return f"{s_str}/{t_str} ({(s / t) * 100:.2f}%)"
         except (TypeError, ValueError, ZeroDivisionError):
             return s_str
 
-    def emp_row(e):
-        scores = e.get("round_scores") or {}
-        row = [
-            e.get("team") or "",
-            e.get("name") or "",
-            e.get("email") or "",
-            e.get("linkedin_id") or "",
-            e.get("role") or "",
-            _format_joining_date_display(e.get("joining_date") or ""),
-            e.get("college") or "",
-            e.get("nirf_rank") or "",
-            e.get("degree") or "",
-            e.get("passing_year") or "",
-        ]
-        for rn, ts in round_headers:
-            row.append(_fmt_cell(scores.get(rn), ts))
-        return row
+    def _custom_display(fdef, val):
+        if val is None or val == "" or (isinstance(val, list) and not val):
+            return ""
+        t = fdef.get("type")
+        if t == "multiselect":
+            return ", ".join(val if isinstance(val, list) else [str(val)])
+        if t == "yesno":
+            return "Yes" if str(val).lower() == "yes" else "No"
+        if t == "checkbox":
+            return "Yes" if val else "No"
+        return str(val)
 
+    def emp_row(e):
+        cf = e.get("custom_fields") or {}
+        emp_scores = e.get("scores") or {}
+        legacy = e.get("round_scores") or {}
+        row = [
+            e.get("team") or "", e.get("name") or "", e.get("email") or "",
+            e.get("linkedin_id") or "", e.get("role") or "",
+            _format_joining_date_display(e.get("joining_date") or ""),
+            e.get("college") or "", e.get("nirf_rank") or "",
+            e.get("degree") or "", e.get("passing_year") or "",
+        ]
+        for f in all_fields:
+            row.append(_custom_display(f, cf.get(f.get("field_id"))))
+        for r in rounds:
+            rid = str(r["_id"])
+            sc = emp_scores.get(rid)
+            if sc is not None and sc.get("score") is not None:
+                row.append(_fmt_cell(sc.get("score"), sc.get("max_score") or _round_current_max(r)))
+            elif r.get("round_name") in legacy and legacy.get(r["round_name"]) not in (None, ""):
+                row.append(_fmt_cell(legacy.get(r["round_name"]), _round_current_max(r)))
+            else:
+                row.append("N/A")
+        return [_safe(c) for c in row]
+
+    headers = [_safe(h) for h in headers]
+    if template:
+        return headers, []
     rows = [emp_row(e) for e in actives]
     if inactives:
-        sep = ["INACTIVE EMPLOYEES"] + [""] * (len(headers) - 1)
-        rows.append(sep)
+        rows.append([_safe("INACTIVE EMPLOYEES")] + [""] * (len(headers) - 1))
         rows.extend([emp_row(e) for e in inactives])
     return headers, rows
 
@@ -652,13 +681,16 @@ async def export_team_scores(
     email: Optional[str] = None,
     role: Optional[str] = None,
     nirf_rank: Optional[str] = None,
+    historical: int = Query(0, ge=0, le=1),
+    template: int = Query(0, ge=0, le=1),
 ):
     await _require_auth(request)
     q = _build_filter_query({
         "employee_status": employee_status, "name": name, "email": email,
         "role": role, "nirf_rank": nirf_rank,
     })
-    headers, rows = await _collect_export_rows(q)
+    headers, rows = await _collect_export_rows(q, historical=bool(historical),
+                                               template=bool(template))
     if fmt == "csv":
         buf = io.StringIO()
         w = csv.writer(buf)
@@ -820,6 +852,9 @@ async def import_team_scores(
     file: UploadFile = File(...),
     preview: int = Query(0, ge=0, le=1),
 ):
+    # When called directly (tests) the Query default is not resolved to an int.
+    if not isinstance(preview, int):
+        preview = 0
     """Import the Consolidated workbook.
 
     Supports CSV, .xls and .xlsx. Auto-detects the header row (skips the

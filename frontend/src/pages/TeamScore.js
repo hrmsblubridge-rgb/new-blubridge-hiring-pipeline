@@ -63,6 +63,7 @@ export default function TeamScore() {
     const [statusModal, setStatusModal] = useState(null);
     const [deleteModal, setDeleteModal] = useState(null);
     const [detailId, setDetailId] = useState(null);
+    const [showCompare, setShowCompare] = useState(false);
     const [progress, setProgress] = useState(null);
     const [selected, setSelected] = useState(() => new Set());
     const importRef = useRef();
@@ -147,7 +148,7 @@ export default function TeamScore() {
     };
     const compare = () => {
         if (selected.size < 2) return toast.message('Select at least two employees to compare');
-        toast.message('Comparison view is delivered in the next stage (Stage 4).');
+        setShowCompare(true);
     };
 
     // Sticky column geometry (px): Select 44 | Status 84 | Actions 96 | Team 150 | Name 190
@@ -302,6 +303,7 @@ export default function TeamScore() {
             {statusModal && <StatusModal emp={statusModal.emp} onConfirm={() => doToggleStatus(statusModal.emp)} onClose={() => setStatusModal(null)} />}
             {deleteModal && <DeleteModal emp={deleteModal.emp} onConfirm={() => doDelete(deleteModal.emp)} onClose={() => setDeleteModal(null)} />}
             {detailId && <EmployeeDetailModal empId={detailId} onClose={() => setDetailId(null)} onEdit={(e) => { setDetailId(null); setEditingEmp(e); setShowEmp(true); }} />}
+            {showCompare && <ComparisonModal initialIds={[...selected]} allEmployees={employees} onClose={() => setShowCompare(false)} />}
             <ProgressDialog open={!!progress} title={progress?.title || 'Working…'} message={progress?.message || 'Please wait…'} percent={progress?.percent} variant={progress?.variant || 'busy'} testId="ts-progress" />
         </div>
     );
@@ -329,6 +331,142 @@ const TdFix = ({ left, w, divider, bg, children }) => (
     <td style={{ left, width: w, minWidth: w }}
         className={`px-3 py-2.5 whitespace-nowrap border-b border-slate-100 sticky z-[4] ${bg} group-hover:bg-slate-50 ${divider ? 'shadow-[inset_-6px_0_6px_-6px_rgba(0,0,0,0.12)]' : ''}`}>{children}</td>
 );
+
+// ─────────────────────── Multi-employee Comparison (Stage 4) ───────────────────────
+const CMP_COLORS = ['bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-violet-500', 'bg-rose-500', 'bg-teal-500'];
+const CMP_TEXT = ['text-emerald-600', 'text-sky-600', 'text-amber-600', 'text-violet-600', 'text-rose-600', 'text-teal-600'];
+
+function ComparisonModal({ initialIds, allEmployees, onClose }) {
+    const [ids, setIds] = useState(() => [...initialIds]);
+    const [data, setData] = useState(null);
+    const [mode, setMode] = useState('raw'); // raw | normalized
+    const [loading, setLoading] = useState(true);
+    const [err, setErr] = useState('');
+
+    useEffect(() => {
+        if (ids.length < 2) { setData(null); setErr('Select at least two employees.'); setLoading(false); return; }
+        let ok = true; setLoading(true); setErr('');
+        ax('get', `/compare?employee_ids=${ids.join(',')}`)
+            .then(r => { if (ok) setData(r.data); })
+            .catch(e => { if (ok) setErr(e.response?.data?.detail || 'Failed to load comparison'); })
+            .finally(() => { if (ok) setLoading(false); });
+        return () => { ok = false; };
+    }, [ids]);
+
+    const empColor = (eid) => { const i = ids.indexOf(eid); return CMP_COLORS[i % CMP_COLORS.length]; };
+    const addable = allEmployees.filter(e => !ids.includes(e.id));
+    const empName = (eid) => (data?.employees.find(x => x.id === eid)?.name) || (allEmployees.find(x => x.id === eid)?.name) || eid;
+    const cellRaw = (c) => c.score == null ? 'N/A' : `${c.score}/${c.max_score}`;
+    const cellPct = (c) => c.percentage == null ? 'N/A' : `${c.percentage}%`;
+
+    return (
+        <Modal onClose={onClose} testid="ts-compare-modal" title={`Compare Employees (${ids.length})`} icon={<ChartBar size={18} />}
+            right={<div className="flex items-center gap-1 bg-slate-100 rounded-lg p-1">
+                <TabBtn on={mode === 'raw'} onClick={() => setMode('raw')} testid="ts-compare-mode-raw">Raw Scores</TabBtn>
+                <TabBtn on={mode === 'normalized'} onClick={() => setMode('normalized')} testid="ts-compare-mode-normalized">Normalized %</TabBtn>
+            </div>}
+            footer={<button onClick={onClose} data-testid="ts-compare-close" className="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm">Close</button>}>
+            {/* add/remove */}
+            <div className="flex items-center gap-2 mb-4 flex-wrap" data-testid="ts-compare-chips">
+                {ids.map(eid => (
+                    <span key={eid} className="inline-flex items-center gap-1.5 text-sm bg-slate-100 border border-slate-200 rounded-full pl-2.5 pr-1.5 py-1">
+                        <span className={`w-2.5 h-2.5 rounded-full ${empColor(eid)}`} />{empName(eid)}
+                        {ids.length > 2 && <button onClick={() => setIds(ids.filter(x => x !== eid))} data-testid={`ts-compare-remove-${eid}`} className="text-slate-400 hover:text-rose-500"><X size={14} /></button>}
+                    </span>
+                ))}
+                {addable.length > 0 && (
+                    <select value="" onChange={e => e.target.value && setIds([...ids, e.target.value])} data-testid="ts-compare-add" className="bg-white border border-slate-300 rounded-full h-8 px-3 text-sm text-slate-500">
+                        <option value="">+ Add employee…</option>
+                        {addable.map(e => <option key={e.id} value={e.id}>{e.name}{e.team ? ` · ${e.team}` : ''}</option>)}
+                    </select>
+                )}
+            </div>
+
+            {loading && <div className="py-10 text-center text-slate-400">Loading comparison…</div>}
+            {!loading && err && <div className="py-10 text-center text-rose-500" data-testid="ts-compare-error">{err}</div>}
+            {!loading && data && (
+                <div className="space-y-6">
+                    {/* summary cards */}
+                    <div className="grid grid-cols-2 md:grid-cols-3 gap-3" data-testid="ts-compare-cards">
+                        {data.employees.map((e, i) => (
+                            <div key={e.id} className="border border-slate-200 rounded-xl p-3" data-testid={`ts-compare-card-${e.id}`}>
+                                <div className="flex items-center gap-2 mb-2"><span className={`w-3 h-3 rounded-full ${CMP_COLORS[i % CMP_COLORS.length]}`} /><span className="font-semibold text-slate-800 truncate">{e.name}</span></div>
+                                <div className="text-xs text-slate-400 mb-2">{e.team || '—'} · {e.role || '—'}</div>
+                                <div className="grid grid-cols-3 gap-1 text-center">
+                                    <div><div className={`text-lg font-bold ${CMP_TEXT[i % CMP_TEXT.length]}`}>{e.avg_percentage != null ? `${e.avg_percentage}%` : 'N/A'}</div><div className="text-[10px] uppercase text-slate-400">Avg</div></div>
+                                    <div><div className="text-lg font-bold text-slate-700">{e.total_recorded}</div><div className="text-[10px] uppercase text-slate-400">Total</div></div>
+                                    <div><div className="text-lg font-bold text-slate-700">{e.recorded_rounds}</div><div className="text-[10px] uppercase text-slate-400">Rounds</div></div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+
+                    {/* ranking / coverage note */}
+                    {data.comparable
+                        ? <div className="bg-emerald-50 border border-emerald-100 rounded-lg px-4 py-2.5 text-sm" data-testid="ts-compare-ranking">
+                            <span className="font-semibold text-emerald-800">Ranking (same round coverage): </span>
+                            {data.ranking.map((r, i) => <span key={r.id} className="text-emerald-700">{i > 0 && ' · '}{i + 1}. {r.name} ({r.avg_percentage}%)</span>)}
+                          </div>
+                        : <div className="bg-amber-50 border border-amber-100 rounded-lg px-4 py-2.5 text-sm text-amber-700" data-testid="ts-compare-no-ranking">Selected employees have different round coverage — an overall ranking is omitted to avoid a misleading comparison. Compare per-round or normalized values below.</div>}
+
+                    {/* chart */}
+                    <div data-testid="ts-compare-chart">
+                        <h4 className="text-xs font-bold uppercase text-slate-400 mb-3">Round-wise {mode === 'raw' ? 'scores' : 'normalized %'}</h4>
+                        <div className="space-y-4">
+                            {data.rounds.map(r => (
+                                <div key={r.round_id}>
+                                    <div className="flex items-center gap-2 mb-1.5"><span className="text-sm font-medium text-slate-700">{r.round_name}</span>{r.status !== 'active' && <span className="text-[10px] uppercase bg-slate-200 text-slate-600 px-1.5 py-0.5 rounded">{r.archived ? 'archived' : 'inactive'}</span>}</div>
+                                    <div className="flex items-end gap-2 h-24 bg-slate-50 rounded-lg p-2">
+                                        {r.cells.map((c, i) => {
+                                            const na = c.score == null;
+                                            const pct = na ? 0 : (mode === 'raw' ? (c.max_score ? (c.score / c.max_score) * 100 : 0) : c.percentage);
+                                            return (
+                                                <div key={c.employee_id} className="flex-1 flex flex-col items-center justify-end h-full" title={empName(c.employee_id)}>
+                                                    {na
+                                                        ? <span className="text-[10px] text-slate-300 mb-1" data-testid={`ts-compare-bar-na-${r.round_id}-${c.employee_id}`}>N/A</span>
+                                                        : <>
+                                                            <span className="text-[10px] text-slate-500 mb-0.5">{mode === 'raw' ? c.score : `${c.percentage}%`}</span>
+                                                            <div className={`w-full rounded-t ${empColor(c.employee_id)}`} style={{ height: `${Math.max(2, Math.min(100, pct))}%` }} data-testid={`ts-compare-bar-${r.round_id}-${c.employee_id}`} />
+                                                          </>}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            ))}
+                            {data.rounds.length === 0 && <p className="text-sm text-slate-400">None of the selected employees has a recorded round score.</p>}
+                        </div>
+                    </div>
+
+                    {/* detailed table */}
+                    <div>
+                        <h4 className="text-xs font-bold uppercase text-slate-400 mb-2">Detailed comparison</h4>
+                        <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                            <table className="w-full text-sm" data-testid="ts-compare-table">
+                                <thead><tr className="bg-slate-50 text-slate-500 text-xs uppercase">
+                                    <th className="px-3 py-2 text-left font-semibold">Round</th>
+                                    {ids.map((eid, i) => <th key={eid} className={`px-3 py-2 text-left font-semibold ${CMP_TEXT[i % CMP_TEXT.length]}`}>{empName(eid)}</th>)}
+                                </tr></thead>
+                                <tbody>
+                                    {data.rounds.map(r => (
+                                        <tr key={r.round_id} data-testid={`ts-compare-trow-${r.round_id}`} className="border-t border-slate-100">
+                                            <td className="px-3 py-2 text-slate-700">{r.round_name}{r.status !== 'active' && <span className="ml-1 text-[10px] text-slate-400">({r.archived ? 'archived' : 'inactive'})</span>}</td>
+                                            {r.cells.map(c => <td key={c.employee_id} className={`px-3 py-2 ${c.score == null ? 'text-slate-300' : 'text-slate-800 font-medium'}`}>{mode === 'raw' ? cellRaw(c) : cellPct(c)}</td>)}
+                                        </tr>
+                                    ))}
+                                    <tr className="border-t-2 border-slate-200 bg-slate-50 font-semibold">
+                                        <td className="px-3 py-2 text-slate-600">Average %</td>
+                                        {ids.map(eid => { const e = data.employees.find(x => x.id === eid); return <td key={eid} className="px-3 py-2 text-slate-800">{e?.avg_percentage != null ? `${e.avg_percentage}%` : 'N/A'}</td>; })}
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </Modal>
+    );
+}
 
 // ─────────────────────── Employee Detail popup (Stage 3) ───────────────────────
 function EmployeeDetailModal({ empId, onClose, onEdit }) {

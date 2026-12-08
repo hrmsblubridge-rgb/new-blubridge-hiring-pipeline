@@ -140,7 +140,9 @@ async def test_export_active_inactive_separation(db, mock_req):
         # Header contains round in `Name(Total)` format.
         assert any(f"{rn}(20)" in h or f"{rn}({rn}" not in h for h in headers)
         # Active row appears before separator, inactive row after.
-        names = [r[0] for r in rows]
+        # iter161+ — "Team" is now Column A; employee name is column index 1,
+        # while the separator row carries its marker in column 0.
+        names = [(r[0] if r[0] == "INACTIVE EMPLOYEES" else r[1]) for r in rows]
         assert "Active1" in names
         sep_idx = names.index("INACTIVE EMPLOYEES")
         assert names.index("Active1") < sep_idx
