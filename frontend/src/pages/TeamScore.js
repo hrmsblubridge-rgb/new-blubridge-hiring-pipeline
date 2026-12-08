@@ -459,7 +459,7 @@ function ComparisonModal({ initialIds, allEmployees, onClose }) {
                                     {data.rounds.map(r => (
                                         <tr key={r.round_id} data-testid={`ts-compare-trow-${r.round_id}`} className="border-t border-slate-100">
                                             <td className="px-3 py-2 text-slate-700">{r.round_name}{r.status !== 'active' && <span className="ml-1 text-[10px] text-slate-400">({r.archived ? 'archived' : 'inactive'})</span>}</td>
-                                            {r.cells.map(c => <td key={c.employee_id} className={`px-3 py-2 ${c.score == null ? 'text-slate-300' : 'text-slate-800 font-medium'}`}>{mode === 'raw' ? cellRaw(c) : cellPct(c)}{r.require_attendance_date && c.score != null && <div className="text-[10px] text-slate-400 font-normal" data-testid={`ts-compare-date-${r.round_id}-${c.employee_id}`}>{c.attendance_date ? fmtDate(c.attendance_date) : 'N/A'}</div>}</td>)}
+                                            {r.cells.map(c => <td key={c.employee_id} className={`px-3 py-2 ${c.score == null ? 'text-slate-300' : 'text-slate-800 font-medium'}`}>{mode === 'raw' ? cellRaw(c) : cellPct(c)}{(r.require_attendance_date || c.attendance_date) && c.score != null && <div className="text-[10px] text-slate-400 font-normal" data-testid={`ts-compare-date-${r.round_id}-${c.employee_id}`}>{c.attendance_date ? fmtDate(c.attendance_date) : 'N/A'}</div>}</td>)}
                                         </tr>
                                     ))}
                                     <tr className="border-t-2 border-slate-200 bg-slate-50 font-semibold">

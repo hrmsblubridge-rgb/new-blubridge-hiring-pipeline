@@ -42,6 +42,17 @@ body {
 
 .app-shell aside .text-white { color: #ffffff !important; }
 .app-shell .text-white { color: #1a2332 !important; }
+/* Keep white labels on solid dark/coloured buttons & badges (higher specificity
+   than the theme remap above, so Compare Selected / Add Employee / Add Round /
+   Apply etc. stay readable). */
+.app-shell .bg-slate-800.text-white,
+.app-shell .bg-slate-900.text-white,
+.app-shell [class*="bg-emerald-6"].text-white,
+.app-shell [class*="bg-emerald-7"].text-white,
+.app-shell [class*="bg-sky-6"].text-white,
+.app-shell [class*="bg-sky-7"].text-white,
+.app-shell [class*="bg-rose-6"].text-white,
+.app-shell [class*="bg-rose-7"].text-white { color: #ffffff !important; }
 .app-shell .text-zinc-100 { color: #1a2332 !important; }
 .app-shell .text-zinc-200 { color: #1a2332 !important; }
 .app-shell .text-zinc-300 { color: #3f4655 !important; }

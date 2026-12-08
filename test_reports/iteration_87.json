@@ -1,0 +1,46 @@
+{
+  "summary": "Frontend E2E (1920x800, Playwright) of the Team Score per-round 'Require Attendance Date' feature at /team-score. Scenarios A-E PASS. Scenario F: comparison works, but the 'Compare Selected' button label is UNREADABLE when enabled (dark text on dark slate-800). That fails the stated readability requirement.",
+  "scenario_results": {
+    "A_add_round_with_reqdate": "PASS - the checkbox ts-round-reqdate and its help text are shown. 'E2E Attn Round' (max 20, ON) was created with the 'Round created' toast, and the amber DATE badge ts-round-datebadge-<id> shows.",
+    "B_employee_date_validation": "PASS - the date input ts-emp-score-date-0 only appears after the date round is selected, and it sits left of the score input (x 1040 vs 1208). Score 15 with no date: save is blocked with the toast 'Attendance date is required for E2E Attn Round' and the modal stays open. With date 2026-11-15 the employee is created. Score 0 with no date is also blocked, and score 0 with a date saves.",
+    "C_column_order": "PASS - the frozen headers are exactly Select, Status, Actions, Team, Name. 'E2E Attn Round Date' (idx 16) comes immediately before 'E2E Attn Round (20)' (idx 17). Non-date rounds have only a score column. No Total Score header.",
+    "D_cells_and_detail": "PASS - Date cell 15-11-2026 with Score 15. The zero employee shows 16-11-2026 with 0, so a real zero is kept. Other employees show N/A for the date and '–' for the score. The detail Round Scores tab shows 'Attendance date: 15-11-2026' with a V1 badge.",
+    "E_historical_preservation": "PASS - after unchecking, the DB has v2 with require_attendance_date=false. The employee score stays at version 1 with date 2026-11-15. The table Date column is removed and the score stays 15. The detail still shows V1 with 'Attendance date: 15-11-2026'. Re-checking created v3 and the DATE badge came back. The rounds list takes about 1s to refresh after Update.",
+    "F_comparison": "PARTIAL - the compare modal opens. Row 15/20 vs 0/20, the zero is shown correctly, ranking is on same round coverage, and there is no Total Score. FAIL: the enabled button label has computed color rgb(26,35,50) on background rgb(30,41,59), so it is invisible (confirmed in screenshot)."
+  },
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "DELETE /api/team-score/rounds/{id}", "issue": "Code review: it only unsets legacy employee.round_scores.<name> and leaves employee.scores.<round_id> orphaned. Low impact."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Compare Selected button", "issue": "The label is unreadable when enabled: dark navy text on a dark slate-800 background. Root cause: the global rule in /app/frontend/src/index.css line 44 `.app-shell .text-white { color: #1a2332 !important; }` overrides Tailwind text-white for every element inside the app shell. The same override makes Add Employee (emerald-600) and Add Round (sky-600) show dark text instead of white, which is lower contrast.", "selector": "[data-testid='ts-compare']", "priority": "HIGH"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Compare modal", "issues": ["Once a round's date requirement is switched OFF, ts-compare-date is hidden for historical scores that were recorded with a date. Gated on the round's current r.require_attendance_date rather than the score having attendance_date. Optional: show the date whenever c.attendance_date exists."]},
+      {"screen": "Employee detail - Round Scores tab / main table", "issues": ["Already in the data before this test: legacy duplicate rounds such as 'R1 - Aptitude(10)' appear under the R1-R5 rounds in the detail, and many employees appear twice in the table (seed duplicates). Not caused by this feature."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Fix the Compare Selected label contrast. Either scope the exception, e.g. add `.app-shell .bg-slate-800.text-white, .app-shell [class*='bg-emerald-6'].text-white, .app-shell [class*='bg-sky-6'].text-white { color:#fff !important; }` after line 44 of index.css, or give the button a class the override doesn't target. Re-verify that the computed color is white when enabled.",
+    "Optional: in ComparisonModal show the attendance date when c.attendance_date exists, even if the round is now OFF.",
+    "Optional: DELETE round should also $unset scores.<round_id> on employees."
+  ],
+  "critical_code_review_comments": [
+    "The global .app-shell .text-white !important override in index.css silently breaks white-on-dark buttons across all app-shell pages.",
+    "TeamScore.js is 1058 lines, over the 700-line guideline. Consider splitting the modals into separate files.",
+    "Main-agent client validation in EmployeeModal (date required for ON rounds, including score 0) matches the backend rules."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "not tested (frontend only requested)", "frontend": "92% (A-E pass; F works but the button contrast requirement fails)"},
+  "seed_data_creation": "Created round 'E2E Attn Round' (6b181c249fcc44c549533cf0) and employees 'E2E Attn Emp' (6b181c289fcc44c549533cf2) and 'E2E Attn Zero' (6b181c2d9fcc44c549533cf4). All three were DELETED by id via the API at the end, and it was verified that no E2E Attn rounds remain. The round's v1->v2->v3 toggles only applied to this test round.",
+  "test_credentials": "Admin User / Admin User (from /app/memory/test_credentials.md) - works",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login testids: username-input, password-input, login-submit-btn. After creating employees use ts-search + ts-apply to find them, because the table reloads asynchronously and paginates at 25. The rounds modal list refreshes about 1s after Update. To check the Compare button, read getComputedStyle color on [data-testid=ts-compare] after selecting 2 rows.",
+  "rca of the issue": "Compare button unreadable: the className includes text-white, but index.css:44 `.app-shell .text-white{color:#1a2332 !important}` (cream-theme remap) wins, so the text renders #1a2332 on bg-slate-800 #1e293b. Fix: add a more specific white-text exception for dark/solid buttons, or move the remap off solid-color buttons."
+}
