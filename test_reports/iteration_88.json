@@ -1,0 +1,24 @@
+{
+  "summary": "Narrow retest of the Compare Selected contrast fix on /team-score at 1920x800 with Admin User. FIXED: with 2 rows selected, ts-compare is enabled and shows color rgb(255,255,255) on bg rgb(30,41,59) (slate-800), and the icon is white too. ts-add-emp is white on rgb(5,150,105) and ts-add-round is white on rgb(2,132,199). Clicking Compare Selected opens ts-compare-modal correctly (2 employee cards, the different-round-coverage warning, round-wise charts, Raw/Normalized tabs, Close). NEW REGRESSION (MEDIUM): the same CSS exception also hits the DISABLED button. With 0 rows selected, ts-compare shows color rgb(255,255,255) on bg rgb(226,232,240) (slate-200), so the label is white on near-white and unreadable.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "TeamScore Compare Selected (disabled state)", "issue": "The exception rule `.app-shell .bg-slate-800.text-white { color:#fff !important }` still matches when the button is disabled, because the bg-slate-800 class stays on the element. Its !important overrides `disabled:text-slate-500`. Result: white text on a slate-200 background, unreadable whenever fewer than 2 rows are selected (the default state).", "selector": "[data-testid='ts-compare']:disabled", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [],
+  "action_items": [
+    "In index.css, exclude disabled buttons from the exception, e.g. `.app-shell .bg-slate-800.text-white:not(:disabled)` (and the same for the emerald, sky and rose selectors). Or add `.app-shell button:disabled.text-white { color:#64748b !important }` after the rule, so the disabled ts-compare goes back to slate-500 text on slate-200."
+  ],
+  "critical_code_review_comments": [
+    "The broad `.app-shell .text-white { color:#1a2332 !important }` remap keeps needing per-colour exceptions. It would be more robust to scope it only to elements without a solid bg-* class, or to remove text-white from light-themed components."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A", "frontend": "90% (enabled-state fix verified; disabled-state regression found)"},
+  "seed_data_creation": "None. No employees or rounds created. Only checkbox selection, which is UI state only.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login is at /login (username-input, password-input, login-submit-btn). /team-score has 21 rows. Measure contrast with getComputedStyle on [data-testid=ts-compare] in both states: 0 selected (disabled) and 2 selected (enabled)."
+}
