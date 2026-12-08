@@ -1,0 +1,30 @@
+{
+  "summary": "Frontend-only test (Playwright, 1920x1080, admin cookie login) of the Team Score corrections A-D plus regression. PASS: (B) no Total anywhere: no column in the main table header, none in the employee detail Overview (only Avg % + Rounds Recorded), no Total stat in the comparison cards or modal, no Total column in the CSV export header. (A) Import round-trip with a 2-row CSV: toast 'Imported +2 / updated 0'. CGPA 8.5/9.1 and Source Referral/Campus show in the custom columns. R1=7, R3=0 shows as 0, and the blank R1 for IMP Two shows as '–'. The detail Round Scores tab shows history '— → 7 · Imported from spreadsheet (imp_test.csv) · Admin User (initial)'. Export shows '0/30 (0.00%)' and 'N/A' for blank. No stray rounds were created (still 5). (D) Show in Table: turning ts-config-show-cgpa OFF removes ts-th-field-cgpa from the table, CGPA is still in the Add Employee form (ts-cf-cgpa) and still in the CSV export, and turning it back ON brings the column back. Regression: the 5 sticky columns keep their left offsets after scrollLeft=600 while Source scrolls under them; all 4 detail tabs render; Edit Employee saves (team changed, scores/CGPA kept); Configure Fields deactivate/activate/archive/restore all work; the Team filter works; pagination with 10 per page gives 2 pages and next/prev work; CSV and XLSX downloads work. FAIL: (C) the enabled Compare Selected button has an invisible label (dark text on a dark background).",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Compare Selected button (enabled state)", "issue": "With 2 or more rows selected, the button background is slate-800 rgb(30,41,59) and the computed text colour is rgb(26,35,50), so the label and icon are effectively invisible (confirmed in an element screenshot). The disabled state is readable (slate-200 bg, dark text). Root cause: the global theme override in /app/frontend/src/index.css line 44 `.app-shell .text-white { color: #1a2332 !important; }` overrides the button's `text-white`. Fix: use a class the remap does not touch (e.g. `text-[#ffffff]` or `!text-white`, or inline style={{color:'#fff'}}), or add a scoped exception such as `.app-shell [data-testid=\"ts-compare\"]:not(:disabled){color:#fff!important}`. The same override also turns the Add Employee (emerald-600) and Add Round (sky-600) labels navy instead of white. Those are still readable but are not the intended white.", "selector": "[data-testid='ts-compare']", "priority": "HIGH"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Team Score Active Fields bar", "issues": ["The subtitle says 'visible in the table, forms and detail view' and still lists CGPA as a chip while its Show in Table setting is OFF. Consider marking hidden-from-table fields (e.g. a muted chip or eye-off icon) or rewording the subtitle."]},
+      {"screen": "Configure Fields modal", "issues": ["The footer Close button has no data-testid (other modals use ts-*-close)."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "HIGH: fix the invisible label on the enabled ts-compare button. The global `.app-shell .text-white` remap in index.css:44 forces navy text on the slate-800 background. Use a non-remapped white class or a scoped override, then check it in a real browser (computed color must be white when enabled).",
+    "Optional: add data-testid='ts-config-close' to the Configure Fields footer Close button.",
+    "Optional: show the hidden-from-table state in the Active Fields summary bar."
+  ],
+  "critical_code_review_comments": [
+    "index.css theme remaps (.app-shell .text-white -> navy) silently break any new dark-background button that uses text-white. Prefer explicit hex colours on dark buttons in TeamScore.js.",
+    "fetchAll() always calls setPage(1). A reload that finishes after the user has paged (e.g. a slow initial load) jumps back to page 1. This was seen once in automation, when Next was clicked right after the page loaded."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "~95% (all delivered items A, B and D plus regression pass; C fails in the enabled state)"},
+  "seed_data_creation": "Imported 2 TEST employees, IMP One (6b1815ec0c2583586a1f9021) and IMP Two (6b1815ec0c2583586a1f9022), via /tmp/imp_test.csv. Both were deleted afterwards (GET returns 404). The employee count is back to 10. The CGPA show_in_table and LinkedIn Verified status/archive toggles were restored to their original values (all active, show_in_table true).",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login is POST /api/login {username,password}. Frontend login testids: username-input, password-input, login-submit-btn. The Team Score API prefix is /api/team-score. Round ids: R1 6b18144f4d278f9fa47e9dbb, R3 6b1814504d278f9fa47e9dbd. To retest C, select 2 rows and read getComputedStyle(ts-compare).color. It must be white, not rgb(26,35,50). Wait about 1.5s after the table loads before clicking pagination, to avoid the setPage(1) reload race."
+}
