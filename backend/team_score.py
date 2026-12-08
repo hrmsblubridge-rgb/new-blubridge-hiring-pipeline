@@ -129,12 +129,15 @@ class EmployeeIn(BaseModel):
     email: Optional[str] = ""
     linkedin_id: Optional[str] = ""
     role: Optional[str] = ""
+    team: Optional[str] = ""
     joining_date: Optional[str] = ""
     college: Optional[str] = ""
     nirf_rank: Optional[str] = ""
     degree: Optional[str] = ""
     passing_year: Optional[str] = ""
-    round_scores: Optional[dict] = None  # {round_name: score}
+    round_scores: Optional[dict] = None  # legacy {round_name: score}
+    custom_fields: Optional[dict] = None  # {field_id: value}
+    scores: Optional[list] = None  # [{round_id, score}] — new per-round-id model
     employee_status: Optional[str] = "active"  # active | inactive
 
 
@@ -403,17 +406,32 @@ async def create_employee(body: EmployeeIn, request: Request):
         "email": (body.email or "").strip(),
         "linkedin_id": (body.linkedin_id or "").strip(),
         "role": (body.role or "").strip(),
+        "team": (body.team or "").strip(),
         "joining_date": _normalize_joining_date(body.joining_date),
         "college": (body.college or "").strip(),
         "nirf_rank": (body.nirf_rank or "").strip(),
         "degree": (body.degree or "").strip(),
         "passing_year": (body.passing_year or "").strip(),
         "round_scores": {k: float(v) for k, v in scores.items() if v not in (None, "")},
+        "custom_fields": await _validate_custom_fields(body.custom_fields, enforce_required=True),
+        "scores": {},
         "created_at": _now(),
         "updated_at": _now(),
     }
     # iter139 — email-based full replace (case-insensitive).
     persisted = await _replace_by_email(doc)
+    # iter180 — apply per-round-id scores (versioned snapshot + audit).
+    if body.scores:
+        editor = await _require_auth(request)
+        for s in body.scores:
+            rid = (s or {}).get("round_id")
+            if not rid:
+                continue
+            rdoc = await _db.ts_rounds.find_one({"_id": _oid(rid)})
+            if rdoc:
+                await _apply_score(persisted, rdoc, (s or {}).get("score"), editor,
+                                   reason="Initial entry via Add Employee")
+    persisted = await _db.ts_employees.find_one({"_id": persisted["_id"]})
     persisted["id"] = str(persisted.pop("_id"))
     return persisted
 
@@ -427,6 +445,11 @@ async def update_employee(emp_id: str, body: EmployeeIn, request: Request):
     scores = body.round_scores or {}
     for rn in list(scores.keys()):
         await _ensure_round_exists(rn)
+    # iter180 — merge custom fields: preserve existing (incl. inactive/historical)
+    # values; only overlay validated ACTIVE-field updates sent by the form.
+    merged_custom = dict(exists.get("custom_fields") or {})
+    if body.custom_fields is not None:
+        merged_custom.update(await _validate_custom_fields(body.custom_fields, enforce_required=False))
     await _db.ts_employees.update_one(
         {"_id": _oid(emp_id)},
         {"$set": {
@@ -434,15 +457,30 @@ async def update_employee(emp_id: str, body: EmployeeIn, request: Request):
             "email": (body.email or "").strip(),
             "linkedin_id": (body.linkedin_id or "").strip(),
             "role": (body.role or "").strip(),
+            "team": (body.team or "").strip(),
             "joining_date": _normalize_joining_date(body.joining_date),
             "college": (body.college or "").strip(),
             "nirf_rank": (body.nirf_rank or "").strip(),
             "degree": (body.degree or "").strip(),
             "passing_year": (body.passing_year or "").strip(),
             "round_scores": {k: float(v) for k, v in scores.items() if v not in (None, "")},
+            "custom_fields": merged_custom,
             "updated_at": _now(),
         }},
     )
+    # iter180 — apply per-round-id score updates (versioned snapshot + audit).
+    if body.scores:
+        editor = await _require_auth(request)
+        emp = await _db.ts_employees.find_one({"_id": _oid(emp_id)})
+        for s in body.scores:
+            rid = (s or {}).get("round_id")
+            if not rid:
+                continue
+            rdoc = await _db.ts_rounds.find_one({"_id": _oid(rid)})
+            if rdoc:
+                await _apply_score(emp, rdoc, (s or {}).get("score"), editor,
+                                   reason="Updated via Edit Employee")
+                emp = await _db.ts_employees.find_one({"_id": _oid(emp_id)})
     # iter139 — consolidate any OTHER rows sharing this email so the
     # edited row remains the sole survivor (case-insensitive).
     await _replace_by_email(
@@ -1391,6 +1429,59 @@ async def _apply_max_score(r: dict, new_max: float, editor: str) -> dict:
                           {"from": old_max, "to": new_max}, editor)
     await _db.ts_rounds.update_one({"_id": r["_id"]}, {"$set": upd})
     return _round_public({**r, **upd})
+
+
+async def _validate_custom_fields(incoming: dict, enforce_required: bool) -> dict:
+    """Validate incoming {field_id: value} against ACTIVE field defs. Returns
+    the normalized active-field values only. Required enforcement is applied
+    only when `enforce_required` (new records / explicit edit of the field)."""
+    incoming = incoming or {}
+    defs = await _db.ts_field_defs.find({"status": "active"}).to_list(None)
+    out = {}
+    for f in defs:
+        fid = f["field_id"]
+        if fid in incoming:
+            val, err = _validate_value(f, incoming[fid])
+            if err:
+                raise HTTPException(status_code=400, detail=f"{f['label']}: {err}")
+            if val is not None:
+                out[fid] = val
+        if enforce_required and f.get("required") and out.get(fid) in (None, "", []):
+            raise HTTPException(status_code=400, detail=f"{f['label']} is required")
+    return out
+
+
+async def _apply_score(emp: dict, round_doc: dict, new_score, editor: str,
+                       reason: str = "Set via employee form"):
+    """Write a per-round-id score with the current version/max snapshot and an
+    audit event. Validates against the round's current maximum."""
+    rid = str(round_doc["_id"])
+    cur_max = _round_current_max(round_doc)
+    cv = round_doc.get("current_version",
+                        (round_doc.get("versions") or [{"version": 1}])[-1]["version"])
+    if new_score is not None:
+        new_score = float(new_score)
+        if new_score < 0 or new_score > cur_max:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Score for {round_doc.get('round_name')} must be between 0 and {cur_max}")
+    prev = (emp.get("scores") or {}).get(rid)
+    prev_score = prev.get("score") if prev else None
+    prev_max = prev.get("max_score") if prev else None
+    is_initial = prev is None or prev_score is None
+    if prev_score == new_score:
+        return
+    entry = {"score": new_score, "version": cv, "max_score": cur_max,
+             "updated_at": _now(), "updated_by": editor}
+    await _db.ts_employees.update_one(
+        {"_id": emp["_id"]}, {"$set": {f"scores.{rid}": entry, "updated_at": _now()}})
+    await _db.ts_score_audit.insert_one({
+        "employee_id": str(emp["_id"]), "round_id": rid,
+        "round_name": round_doc.get("round_name"), "version": cv,
+        "prev_score": prev_score, "new_score": new_score,
+        "prev_max": prev_max, "new_max": cur_max, "editor": editor,
+        "reason": reason, "kind": "initial" if is_initial else "correction",
+        "at": _now()})
 
 
 # ─────────────────────── Dynamic field definitions ───────────────────────
