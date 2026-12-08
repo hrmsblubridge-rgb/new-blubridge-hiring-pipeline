@@ -121,6 +121,7 @@ def _format_joining_date_display(value) -> str:
 class RoundIn(BaseModel):
     round_name: str
     total_score: float
+    description: Optional[str] = None
 
 
 class EmployeeIn(BaseModel):
@@ -140,15 +141,22 @@ class EmployeeIn(BaseModel):
 # ─────────────────────── Rounds CRUD ─────────────────────────────────────
 
 @ts_router.get("/rounds")
-async def list_rounds(request: Request):
+async def list_rounds(request: Request, status: Optional[str] = None):
     await _require_auth(request)
-    rows = await _db.ts_rounds.find({}).sort("round_name", 1).to_list(None)
-    return {"rounds": [_strip_oid(r) for r in rows]}
+    q = {}
+    if status in ("active", "inactive", "archived"):
+        q["status"] = status
+    elif status == "non_archived":
+        q["status"] = {"$ne": "archived"}
+    rows = await _db.ts_rounds.find(q).to_list(None)
+    rows.sort(key=lambda r: (r.get("display_order", 10 ** 9),
+                             (r.get("round_name") or "").lower()))
+    return {"rounds": [_round_public(r) for r in rows]}
 
 
 @ts_router.post("/rounds")
 async def create_round(body: RoundIn, request: Request):
-    await _require_auth(request)
+    editor = await _require_auth(request)
     name = (body.round_name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Round name required")
@@ -157,21 +165,30 @@ async def create_round(body: RoundIn, request: Request):
     )
     if existing:
         raise HTTPException(status_code=409, detail="Round already exists")
+    mx = float(body.total_score or 0)
+    last = await _db.ts_rounds.find_one(sort=[("display_order", -1)])
+    order = ((last or {}).get("display_order", 0)) + 1
     doc = {
         "round_name": name,
-        "total_score": float(body.total_score or 0),
+        "description": body.description or "",
+        "total_score": mx,
+        "status": "active",
+        "display_order": order,
+        "current_version": 1,
+        "versions": [{"version": 1, "max_score": mx, "created_at": _now()}],
         "created_at": _now(),
         "updated_at": _now(),
     }
     res = await _db.ts_rounds.insert_one(doc)
-    doc["id"] = str(res.inserted_id)
-    doc.pop("_id", None)
-    return doc
+    doc["_id"] = res.inserted_id
+    await _log_config("round", res.inserted_id, "created",
+                      {"name": name, "max_score": mx}, editor)
+    return _round_public(doc)
 
 
 @ts_router.put("/rounds/{round_id}")
 async def update_round(round_id: str, body: RoundIn, request: Request):
-    await _require_auth(request)
+    editor = await _require_auth(request)
     doc = await _db.ts_rounds.find_one({"_id": _oid(round_id)})
     if not doc:
         raise HTTPException(status_code=404, detail="Round not found")
@@ -179,15 +196,11 @@ async def update_round(round_id: str, body: RoundIn, request: Request):
     new_name = (body.round_name or "").strip()
     if not new_name:
         raise HTTPException(status_code=400, detail="Round name required")
-    await _db.ts_rounds.update_one(
-        {"_id": _oid(round_id)},
-        {"$set": {
-            "round_name": new_name,
-            "total_score": float(body.total_score or 0),
-            "updated_at": _now(),
-        }},
-    )
-    # If renamed → rename the key in every employee's round_scores
+    set_fields = {"round_name": new_name, "updated_at": _now()}
+    if body.description is not None:
+        set_fields["description"] = body.description or ""
+    await _db.ts_rounds.update_one({"_id": doc["_id"]}, {"$set": set_fields})
+    # If renamed → rename the key in every employee's legacy round_scores
     if old_name and new_name != old_name:
         async for emp in _db.ts_employees.find(
             {f"round_scores.{old_name}": {"$exists": True}}
@@ -197,7 +210,14 @@ async def update_round(round_id: str, body: RoundIn, request: Request):
             await _db.ts_employees.update_one(
                 {"_id": emp["_id"]}, {"$set": {"round_scores": scores}}
             )
-    return {"success": True}
+        await _log_config("round", round_id, "renamed",
+                          {"from": old_name, "to": new_name}, editor)
+    doc = await _db.ts_rounds.find_one({"_id": doc["_id"]})
+    new_max = float(body.total_score or 0)
+    if new_max != _round_current_max(doc):
+        await _apply_max_score(doc, new_max, editor)
+        doc = await _db.ts_rounds.find_one({"_id": doc["_id"]})
+    return {**_round_public(doc), "success": True}
 
 
 @ts_router.delete("/rounds/{round_id}")
@@ -1202,6 +1222,666 @@ async def suggest_employees(request: Request, q: str = Query("", max_length=200)
     ]}
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# iter180 — Team Score ENHANCEMENT (Stage 1 backend foundation).
+# Dynamic employee fields, round lifecycle + versioned max scores,
+# per-round-id score records with audit, config history, comparison.
+# Additive & non-destructive: legacy `round_scores` (keyed by name) is left
+# untouched; new per-round-id scores live under `ts_employees.scores`.
+# New collections: ts_field_defs, ts_score_audit, ts_config_history.
+# ═══════════════════════════════════════════════════════════════════════
+
+FIELD_TYPES = {"text", "multiline", "number", "date", "email", "phone",
+               "url", "dropdown", "multiselect", "yesno", "checkbox"}
+_OPTION_TYPES = {"dropdown", "multiselect"}
+_COMPATIBLE_TYPE_CHANGES = {("text", "multiline"), ("multiline", "text")}
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+SAMPLE_TAG = "__ts_sample__"
+
+
+def _slugify(label: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", (label or "").strip().lower()).strip("_")
+    return s or "field"
+
+
+async def _unique_field_id(base: str) -> str:
+    fid, n = base, 2
+    while await _db.ts_field_defs.find_one({"field_id": fid}):
+        fid = f"{base}_{n}"
+        n += 1
+    return fid
+
+
+def _norm_options(options) -> list:
+    out = []
+    for o in (options or []):
+        if isinstance(o, str):
+            v = o.strip()
+            if v:
+                out.append({"value": v, "label": v, "active": True})
+        elif isinstance(o, dict):
+            v = o.get("value") if o.get("value") is not None else o.get("label")
+            if v is None or str(v).strip() == "":
+                continue
+            out.append({"value": str(v), "label": str(o.get("label", v)),
+                        "active": bool(o.get("active", True))})
+    return out
+
+
+def _field_public(f: dict) -> dict:
+    return {
+        "field_id": f.get("field_id"), "label": f.get("label"),
+        "type": f.get("type"), "required": bool(f.get("required")),
+        "status": f.get("status", "active"),
+        "display_order": f.get("display_order", 0),
+        "options": f.get("options") or [],
+        "sample": bool(f.get("sample")),
+        "created_at": f.get("created_at"), "updated_at": f.get("updated_at"),
+    }
+
+
+def _validate_value(fdef: dict, value):
+    """Return (normalized_value, error). Empty is allowed here; required
+    enforcement is the caller's job. Historical option values are NOT
+    re-validated — only values written through this path are checked."""
+    t = fdef.get("type")
+    if value in (None, "", []):
+        return None, None
+    try:
+        if t in ("text", "multiline"):
+            return str(value), None
+        if t == "number":
+            return float(value), None
+        if t == "date":
+            return (_normalize_joining_date(value) or None), None
+        if t == "email":
+            s = str(value).strip()
+            return (s, None) if _EMAIL_RE.match(s) else (None, "Invalid email")
+        if t == "phone":
+            return (re.sub(r"[^\d+]", "", str(value)) or None), None
+        if t == "url":
+            s = str(value).strip()
+            return (s, None) if re.match(r"^https?://", s) else (None, "Invalid URL")
+        if t == "yesno":
+            s = str(value).strip().lower()
+            if s in ("yes", "true", "1"):
+                return "yes", None
+            if s in ("no", "false", "0"):
+                return "no", None
+            return None, "Must be Yes or No"
+        if t == "checkbox":
+            return (str(value).strip().lower() in ("true", "1", "yes", "on")), None
+        if t == "dropdown":
+            opts = {o["value"] for o in (fdef.get("options") or []) if o.get("active", True)}
+            s = str(value)
+            return (s, None) if s in opts else (None, f"'{s}' is not an allowed option")
+        if t == "multiselect":
+            opts = {o["value"] for o in (fdef.get("options") or []) if o.get("active", True)}
+            vals = value if isinstance(value, list) else [
+                v.strip() for v in str(value).split(",") if v.strip()]
+            bad = [v for v in vals if v not in opts]
+            return (vals, None) if not bad else (None, f"Not allowed: {', '.join(bad)}")
+    except (ValueError, TypeError):
+        return None, f"Invalid value for {t}"
+    return str(value), None
+
+
+async def _log_config(entity, entity_id, action, details, editor):
+    await _db.ts_config_history.insert_one({
+        "entity": entity, "entity_id": str(entity_id), "action": action,
+        "details": details or {}, "editor": editor or "system", "at": _now(),
+    })
+
+
+def _round_current_max(r: dict) -> float:
+    vers = r.get("versions")
+    if vers:
+        cv = r.get("current_version", vers[-1].get("version"))
+        for v in vers:
+            if v.get("version") == cv:
+                return float(v.get("max_score", 0) or 0)
+        return float(vers[-1].get("max_score", 0) or 0)
+    return float(r.get("total_score", 0) or 0)
+
+
+def _round_public(r: dict) -> dict:
+    vers = r.get("versions") or [{
+        "version": 1, "max_score": float(r.get("total_score", 0) or 0),
+        "created_at": r.get("created_at")}]
+    return {
+        "id": str(r.get("_id")), "round_name": r.get("round_name"),
+        "description": r.get("description", ""),
+        "status": r.get("status", "active"),
+        "display_order": r.get("display_order", 0),
+        "current_version": r.get("current_version", vers[-1].get("version")),
+        "max_score": _round_current_max(r),
+        "total_score": _round_current_max(r),
+        "versions": vers,
+        "sample": bool(r.get("sample")),
+        "created_at": r.get("created_at"), "updated_at": r.get("updated_at"),
+    }
+
+
+async def _apply_max_score(r: dict, new_max: float, editor: str) -> dict:
+    """Change a round's maximum. If any employee already has a recorded score
+    for this round, create a NEW version (historical scores keep their own
+    version/max snapshot). Otherwise edit the current version in place."""
+    rid = str(r["_id"])
+    new_max = float(new_max)
+    old_max = _round_current_max(r)
+    if new_max == old_max:
+        return _round_public(r)
+    vers = [dict(v) for v in (r.get("versions") or [
+        {"version": 1, "max_score": old_max, "created_at": r.get("created_at")}])]
+    has_scores = await _db.ts_employees.find_one({f"scores.{rid}.score": {"$ne": None}})
+    if has_scores:
+        newv = max(v.get("version", 0) for v in vers) + 1
+        vers.append({"version": newv, "max_score": new_max, "created_at": _now()})
+        upd = {"versions": vers, "current_version": newv,
+               "total_score": new_max, "updated_at": _now()}
+        await _log_config("round", rid, "max_score_versioned",
+                          {"from": old_max, "to": new_max, "version": newv}, editor)
+    else:
+        cv = r.get("current_version", vers[-1]["version"])
+        for v in vers:
+            if v.get("version") == cv:
+                v["max_score"] = new_max
+        upd = {"versions": vers, "total_score": new_max, "updated_at": _now()}
+        await _log_config("round", rid, "max_score_changed",
+                          {"from": old_max, "to": new_max}, editor)
+    await _db.ts_rounds.update_one({"_id": r["_id"]}, {"$set": upd})
+    return _round_public({**r, **upd})
+
+
+# ─────────────────────── Dynamic field definitions ───────────────────────
+
+class FieldDefIn(BaseModel):
+    label: str
+    type: str
+    required: Optional[bool] = False
+    display_order: Optional[int] = None
+    options: Optional[list] = None
+    field_id: Optional[str] = None
+
+
+class FieldUpdateIn(BaseModel):
+    label: Optional[str] = None
+    required: Optional[bool] = None
+    display_order: Optional[int] = None
+    options: Optional[list] = None
+    type: Optional[str] = None
+
+
+class StatusIn(BaseModel):
+    status: str
+
+
+class ReorderIn(BaseModel):
+    order: list
+
+
+class MaxScoreIn(BaseModel):
+    max_score: float
+    reason: Optional[str] = ""
+
+
+class ScoreIn(BaseModel):
+    round_id: str
+    score: Optional[float] = None
+    reason: Optional[str] = ""
+
+
+@ts_router.get("/fields")
+async def list_fields(request: Request, status: Optional[str] = None):
+    await _require_auth(request)
+    q = {}
+    if status in ("active", "inactive", "archived"):
+        q["status"] = status
+    elif status == "non_archived":
+        q["status"] = {"$ne": "archived"}
+    rows = await _db.ts_field_defs.find(q).sort("display_order", 1).to_list(None)
+    return {"fields": [_field_public(f) for f in rows]}
+
+
+@ts_router.post("/fields")
+async def create_field(body: FieldDefIn, request: Request):
+    editor = await _require_auth(request)
+    label = (body.label or "").strip()
+    if not label:
+        raise HTTPException(status_code=400, detail="Field label required")
+    t = (body.type or "").strip().lower()
+    if t not in FIELD_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported field type '{t}'")
+    fid = await _unique_field_id(_slugify(body.field_id or label))
+    order = body.display_order
+    if order is None:
+        last = await _db.ts_field_defs.find_one(sort=[("display_order", -1)])
+        order = ((last or {}).get("display_order", 0)) + 1
+    doc = {"field_id": fid, "label": label, "type": t,
+           "required": bool(body.required), "status": "active",
+           "display_order": int(order),
+           "options": _norm_options(body.options) if t in _OPTION_TYPES else [],
+           "created_at": _now(), "updated_at": _now()}
+    await _db.ts_field_defs.insert_one(doc)
+    await _log_config("field", fid, "created", {"label": label, "type": t}, editor)
+    return _field_public(doc)
+
+
+@ts_router.put("/fields/{field_id}")
+async def update_field(field_id: str, body: FieldUpdateIn, request: Request):
+    editor = await _require_auth(request)
+    f = await _db.ts_field_defs.find_one({"field_id": field_id})
+    if not f:
+        raise HTTPException(status_code=404, detail="Field not found")
+    upd = {"updated_at": _now()}
+    changes = {}
+    if body.label is not None and body.label.strip():
+        upd["label"] = body.label.strip()
+        changes["label"] = upd["label"]
+    if body.required is not None:
+        upd["required"] = bool(body.required)
+        changes["required"] = upd["required"]
+    if body.display_order is not None:
+        upd["display_order"] = int(body.display_order)
+    if body.options is not None and f.get("type") in _OPTION_TYPES:
+        upd["options"] = _norm_options(body.options)
+    if body.type is not None and body.type.strip().lower() != f.get("type"):
+        newt = body.type.strip().lower()
+        if newt not in FIELD_TYPES:
+            raise HTTPException(status_code=400, detail="Unsupported field type")
+        has_values = await _db.ts_employees.find_one(
+            {f"custom_fields.{field_id}": {"$nin": [None, "", []]}})
+        if has_values and (f.get("type"), newt) not in _COMPATIBLE_TYPE_CHANGES:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"Cannot change type from {f.get('type')} to {newt}: "
+                        "existing values would be invalidated. Create a new field instead."))
+        upd["type"] = newt
+        changes["type"] = newt
+        if newt in _OPTION_TYPES and "options" not in upd:
+            upd["options"] = _norm_options(body.options or f.get("options"))
+    await _db.ts_field_defs.update_one({"field_id": field_id}, {"$set": upd})
+    await _log_config("field", field_id, "updated", changes, editor)
+    return _field_public({**f, **upd})
+
+
+@ts_router.post("/fields/{field_id}/status")
+async def set_field_status(field_id: str, body: StatusIn, request: Request):
+    editor = await _require_auth(request)
+    st = (body.status or "").lower()
+    if st not in ("active", "inactive", "archived"):
+        raise HTTPException(status_code=400, detail="Invalid status")
+    f = await _db.ts_field_defs.find_one({"field_id": field_id})
+    if not f:
+        raise HTTPException(status_code=404, detail="Field not found")
+    await _db.ts_field_defs.update_one(
+        {"field_id": field_id}, {"$set": {"status": st, "updated_at": _now()}})
+    await _log_config("field", field_id, f"status:{st}",
+                      {"from": f.get("status", "active"), "to": st}, editor)
+    return {"success": True, "status": st}
+
+
+@ts_router.post("/fields/{field_id}/duplicate")
+async def duplicate_field(field_id: str, request: Request):
+    editor = await _require_auth(request)
+    f = await _db.ts_field_defs.find_one({"field_id": field_id})
+    if not f:
+        raise HTTPException(status_code=404, detail="Field not found")
+    fid = await _unique_field_id(_slugify(f["field_id"] + "_copy"))
+    last = await _db.ts_field_defs.find_one(sort=[("display_order", -1)])
+    doc = {"field_id": fid, "label": f["label"] + " (Copy)", "type": f["type"],
+           "required": bool(f.get("required")), "status": "active",
+           "display_order": ((last or {}).get("display_order", 0)) + 1,
+           "options": f.get("options") or [],
+           "created_at": _now(), "updated_at": _now()}
+    await _db.ts_field_defs.insert_one(doc)
+    await _log_config("field", fid, "duplicated", {"from": field_id}, editor)
+    return _field_public(doc)
+
+
+@ts_router.post("/fields/reorder")
+async def reorder_fields(body: ReorderIn, request: Request):
+    editor = await _require_auth(request)
+    for i, fid in enumerate(body.order or []):
+        await _db.ts_field_defs.update_one(
+            {"field_id": fid}, {"$set": {"display_order": i, "updated_at": _now()}})
+    await _log_config("field", "*", "reordered", {"order": body.order}, editor)
+    return {"success": True}
+
+
+# ─────────────────────── Round lifecycle ─────────────────────────────────
+
+@ts_router.post("/rounds/{round_id}/status")
+async def set_round_status(round_id: str, body: StatusIn, request: Request):
+    editor = await _require_auth(request)
+    st = (body.status or "").lower()
+    if st not in ("active", "inactive", "archived"):
+        raise HTTPException(status_code=400, detail="Invalid status")
+    r = await _db.ts_rounds.find_one({"_id": _oid(round_id)})
+    if not r:
+        raise HTTPException(status_code=404, detail="Round not found")
+    await _db.ts_rounds.update_one(
+        {"_id": r["_id"]}, {"$set": {"status": st, "updated_at": _now()}})
+    await _log_config("round", round_id, f"status:{st}",
+                      {"from": r.get("status", "active"), "to": st}, editor)
+    return {"success": True, "status": st}
+
+
+@ts_router.post("/rounds/{round_id}/duplicate")
+async def duplicate_round(round_id: str, request: Request):
+    editor = await _require_auth(request)
+    r = await _db.ts_rounds.find_one({"_id": _oid(round_id)})
+    if not r:
+        raise HTTPException(status_code=404, detail="Round not found")
+    base = (r.get("round_name") or "Round") + " (Copy)"
+    name, n = base, 2
+    while await _db.ts_rounds.find_one(
+            {"round_name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}):
+        name = f"{base} {n}"
+        n += 1
+    mx = _round_current_max(r)
+    last = await _db.ts_rounds.find_one(sort=[("display_order", -1)])
+    doc = {"round_name": name, "description": r.get("description", ""),
+           "total_score": mx, "status": "active",
+           "display_order": ((last or {}).get("display_order", 0)) + 1,
+           "current_version": 1,
+           "versions": [{"version": 1, "max_score": mx, "created_at": _now()}],
+           "created_at": _now(), "updated_at": _now()}
+    res = await _db.ts_rounds.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    await _log_config("round", res.inserted_id, "duplicated", {"from": round_id}, editor)
+    return _round_public(doc)
+
+
+@ts_router.post("/rounds/reorder")
+async def reorder_rounds(body: ReorderIn, request: Request):
+    editor = await _require_auth(request)
+    for i, rid in enumerate(body.order or []):
+        try:
+            await _db.ts_rounds.update_one(
+                {"_id": _oid(rid)}, {"$set": {"display_order": i, "updated_at": _now()}})
+        except HTTPException:
+            continue
+    await _log_config("round", "*", "reordered", {"order": body.order}, editor)
+    return {"success": True}
+
+
+@ts_router.post("/rounds/{round_id}/max-score")
+async def change_round_max(round_id: str, body: MaxScoreIn, request: Request):
+    editor = await _require_auth(request)
+    r = await _db.ts_rounds.find_one({"_id": _oid(round_id)})
+    if not r:
+        raise HTTPException(status_code=404, detail="Round not found")
+    if float(body.max_score) <= 0:
+        raise HTTPException(status_code=400, detail="Maximum score must be positive")
+    return await _apply_max_score(r, body.max_score, editor)
+
+
+# ─────────────────────── Score entry + audit ─────────────────────────────
+
+@ts_router.put("/employees/{emp_id}/scores")
+async def set_employee_score(emp_id: str, body: ScoreIn, request: Request):
+    editor = await _require_auth(request)
+    emp = await _db.ts_employees.find_one({"_id": _oid(emp_id)})
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    r = await _db.ts_rounds.find_one({"_id": _oid(body.round_id)})
+    if not r:
+        raise HTTPException(status_code=404, detail="Round not found")
+    rid = str(r["_id"])
+    cur_max = _round_current_max(r)
+    cv = r.get("current_version", (r.get("versions") or [{"version": 1}])[-1]["version"])
+    new_score = body.score
+    if new_score is not None:
+        new_score = float(new_score)
+        if new_score < 0:
+            raise HTTPException(status_code=400, detail="Score cannot be negative")
+        if new_score > cur_max:
+            raise HTTPException(status_code=400,
+                                detail=f"Score {new_score} exceeds maximum {cur_max}")
+    scores = emp.get("scores") or {}
+    prev = scores.get(rid)
+    prev_score = prev.get("score") if prev else None
+    prev_max = prev.get("max_score") if prev else None
+    is_initial = prev is None or prev_score is None
+    if not is_initial and prev_score != new_score and not (body.reason or "").strip():
+        raise HTTPException(status_code=400,
+                            detail="A reason is required when changing an existing score")
+    entry = {"score": new_score, "version": cv, "max_score": cur_max,
+             "updated_at": _now(), "updated_by": editor}
+    await _db.ts_employees.update_one(
+        {"_id": emp["_id"]}, {"$set": {f"scores.{rid}": entry, "updated_at": _now()}})
+    await _db.ts_score_audit.insert_one({
+        "employee_id": emp_id, "round_id": rid, "round_name": r.get("round_name"),
+        "version": cv, "prev_score": prev_score, "new_score": new_score,
+        "prev_max": prev_max, "new_max": cur_max, "editor": editor,
+        "reason": (body.reason or "").strip(),
+        "kind": "initial" if is_initial else "correction", "at": _now()})
+    return {"success": True, "round_id": rid, "score": new_score,
+            "max_score": cur_max, "version": cv}
+
+
+@ts_router.get("/employees/{emp_id}/score-history")
+async def employee_score_history(emp_id: str, request: Request,
+                                 round_id: Optional[str] = None):
+    await _require_auth(request)
+    q = {"employee_id": emp_id}
+    if round_id:
+        q["round_id"] = round_id
+    rows = await _db.ts_score_audit.find(q).sort("at", -1).to_list(None)
+    return {"history": [_strip_oid(r) for r in rows]}
+
+
+@ts_router.get("/employees/{emp_id}")
+async def get_employee_detail(emp_id: str, request: Request):
+    await _require_auth(request)
+    emp = await _db.ts_employees.find_one({"_id": _oid(emp_id)})
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    rounds = {str(r["_id"]): r async for r in _db.ts_rounds.find({})}
+    scores = emp.get("scores") or {}
+    detail, total, pct_sum, pct_cnt = [], 0.0, 0.0, 0
+    for rid, r in rounds.items():
+        sc = scores.get(rid)
+        active = r.get("status", "active") == "active"
+        if not active and not sc:
+            continue
+        s = sc.get("score") if sc else None
+        mx = (sc.get("max_score") if sc else None) or _round_current_max(r)
+        detail.append({
+            "round_id": rid, "round_name": r.get("round_name"),
+            "status": r.get("status", "active"), "score": s, "max_score": mx,
+            "version": sc.get("version") if sc else None,
+            "percentage": round(s / mx * 100, 1) if (s is not None and mx) else None,
+            "updated_at": sc.get("updated_at") if sc else None})
+        if s is not None:
+            total += s
+            if mx:
+                pct_sum += s / mx * 100
+                pct_cnt += 1
+    detail.sort(key=lambda e: (rounds[e["round_id"]].get("display_order", 10 ** 9),
+                               (e["round_name"] or "").lower()))
+    out = _strip_oid(dict(emp))
+    out["custom_fields"] = emp.get("custom_fields") or {}
+    out["round_scores_detail"] = detail
+    out["analytics"] = {
+        "total_recorded": round(total, 2),
+        "avg_percentage": round(pct_sum / pct_cnt, 1) if pct_cnt else None,
+        "recorded_rounds": pct_cnt}
+    return out
+
+
+# ─────────────────────── Comparison ──────────────────────────────────────
+
+@ts_router.get("/compare")
+async def compare_employees(request: Request, employee_ids: str = Query(...)):
+    await _require_auth(request)
+    ids = [s.strip() for s in employee_ids.split(",") if s.strip()]
+    oids = []
+    for s in ids:
+        try:
+            oids.append(ObjectId(s))
+        except Exception:  # noqa: BLE001
+            continue
+    if len(oids) < 2:
+        raise HTTPException(status_code=400, detail="Select at least two employees")
+    found = await _db.ts_employees.find({"_id": {"$in": oids}}).to_list(None)
+    by_id = {str(e["_id"]): e for e in found}
+    emps = [by_id[s] for s in ids if s in by_id]
+    if len(emps) < 2:
+        raise HTTPException(status_code=400, detail="Select at least two valid employees")
+    rounds = {str(r["_id"]): r async for r in _db.ts_rounds.find({})}
+    included = [rid for rid, r in rounds.items()
+                if any((e.get("scores") or {}).get(rid, {}).get("score") is not None
+                       for e in emps)]
+    included.sort(key=lambda rid: (rounds[rid].get("display_order", 10 ** 9),
+                                   (rounds[rid].get("round_name") or "").lower()))
+    emp_out = []
+    for e in emps:
+        sc = e.get("scores") or {}
+        recorded = [rid for rid in included if sc.get(rid, {}).get("score") is not None]
+        total = sum(sc[rid]["score"] for rid in recorded)
+        pcts = [sc[rid]["score"] / sc[rid]["max_score"] * 100
+                for rid in recorded if sc[rid].get("max_score")]
+        emp_out.append({
+            "id": str(e["_id"]), "name": e.get("name"), "team": e.get("team"),
+            "role": e.get("role"), "total_recorded": round(total, 2),
+            "recorded_rounds": len(recorded),
+            "avg_percentage": round(sum(pcts) / len(pcts), 1) if pcts else None,
+            "recorded_round_ids": recorded})
+    rounds_out = []
+    for rid in included:
+        r = rounds[rid]
+        cells = []
+        for e in emps:
+            sc = (e.get("scores") or {}).get(rid)
+            if sc and sc.get("score") is not None:
+                s = sc["score"]
+                mx = sc.get("max_score") or _round_current_max(r)
+                cells.append({"employee_id": str(e["_id"]), "score": s, "max_score": mx,
+                              "percentage": round(s / mx * 100, 1) if mx else None})
+            else:
+                cells.append({"employee_id": str(e["_id"]), "score": None,
+                              "max_score": None, "percentage": None})
+        rounds_out.append({"round_id": rid, "round_name": r.get("round_name"),
+                           "status": r.get("status", "active"),
+                           "archived": r.get("status") == "archived", "cells": cells})
+    recorded_sets = [frozenset(eo["recorded_round_ids"]) for eo in emp_out]
+    comparable = len(set(recorded_sets)) == 1 and len(recorded_sets[0]) > 0
+    ranking = None
+    if comparable:
+        ranking = [{"id": eo["id"], "name": eo["name"],
+                    "avg_percentage": eo["avg_percentage"],
+                    "total_recorded": eo["total_recorded"]}
+                   for eo in sorted(emp_out, key=lambda x: x["avg_percentage"] or 0,
+                                    reverse=True)]
+    return {"employees": emp_out, "rounds": rounds_out,
+            "comparable": comparable, "ranking": ranking}
+
+
+# ─────────────────────── Config history ──────────────────────────────────
+
+@ts_router.get("/config-history")
+async def config_history(request: Request, entity: Optional[str] = None,
+                         entity_id: Optional[str] = None):
+    await _require_auth(request)
+    q = {}
+    if entity:
+        q["entity"] = entity
+    if entity_id:
+        q["entity_id"] = entity_id
+    rows = await _db.ts_config_history.find(q).sort("at", -1).limit(500).to_list(None)
+    return {"history": [_strip_oid(r) for r in rows]}
+
+
+# ─────────────────────── Dev-only synthetic sample data ──────────────────
+
+def _assert_dev_db():
+    name = getattr(_db, "name", None)
+    if name != "hiring_ai_testing":
+        raise HTTPException(
+            status_code=403,
+            detail=f"Sample data is only allowed in the development database "
+                   f"(connected: {name})")
+
+
+async def _clear_sample():
+    await _db.ts_field_defs.delete_many({"sample": True})
+    await _db.ts_rounds.delete_many({"sample": True})
+    await _db.ts_employees.delete_many({"sample": True})
+
+
+@ts_router.post("/dev/clear-sample")
+async def clear_sample(request: Request):
+    await _require_auth(request)
+    _assert_dev_db()
+    await _clear_sample()
+    return {"success": True}
+
+
+@ts_router.post("/dev/seed-sample")
+async def seed_sample(request: Request):
+    editor = await _require_auth(request)
+    _assert_dev_db()
+    import random
+    await _clear_sample()
+    now = _now()
+    fields = [("Source", "dropdown", False, ["Referral", "Campus", "Job Portal", "LinkedIn"]),
+              ("Experience (Years)", "number", True, None),
+              ("Skills", "multiselect", False, ["Python", "ML", "NLP", "React", "SQL"]),
+              ("CGPA", "number", False, None),
+              ("Full-time Eligible", "yesno", False, None),
+              ("LinkedIn Verified", "checkbox", False, None)]
+    field_ids = {}
+    for i, (label, t, req, opts) in enumerate(fields):
+        fid = await _unique_field_id(_slugify(label))
+        await _db.ts_field_defs.insert_one({
+            "field_id": fid, "label": label, "type": t, "required": req,
+            "status": "active", "display_order": i,
+            "options": _norm_options(opts) if opts else [],
+            "created_at": now, "updated_at": now, "sample": True})
+        field_ids[label] = fid
+    rdefs = [("R1 - Aptitude", 10), ("R2 - Coding", 20), ("R3 - ML", 30),
+             ("R4 - Interview", 40), ("R5 - Culture Fit", 20)]
+    round_ids = {}
+    for i, (rn, mx) in enumerate(rdefs):
+        res = await _db.ts_rounds.insert_one({
+            "round_name": rn, "description": "", "total_score": mx,
+            "status": "active", "display_order": i, "current_version": 1,
+            "versions": [{"version": 1, "max_score": mx, "created_at": now}],
+            "created_at": now, "updated_at": now, "sample": True})
+        round_ids[rn] = str(res.inserted_id)
+    teams = ["Research Unit", "Business Team", "Data Team"]
+    roles = ["AI Research Engineer", "Business Development", "Data Analyst"]
+    names = ["Adari Rama Sukanya", "Adhitya Charan", "Vedang Urade", "Mannan Pathak",
+             "Adwaid Suresh", "Ajay Arivalagan", "Sabari R", "Dhanush",
+             "Aaron Sonnie", "Umesh Gana"]
+    for idx, nm in enumerate(names):
+        cf = {field_ids["Experience (Years)"]: round(random.uniform(0, 6), 1),
+              field_ids["Source"]: random.choice(["Referral", "Campus", "Job Portal", "LinkedIn"]),
+              field_ids["Skills"]: random.sample(["Python", "ML", "NLP", "React", "SQL"], 2),
+              field_ids["CGPA"]: round(random.uniform(6.5, 9.5), 2),
+              field_ids["Full-time Eligible"]: random.choice(["yes", "no"]),
+              field_ids["LinkedIn Verified"]: bool(random.getrandbits(1))}
+        chosen = random.sample(rdefs, k=random.choice([3, 4, 4, 5]))
+        emp_scores = {}
+        for rn, mx in chosen:
+            emp_scores[round_ids[rn]] = {
+                "score": float(random.randint(int(mx * 0.4), mx)), "version": 1,
+                "max_score": float(mx), "updated_at": now, "updated_by": editor}
+        await _db.ts_employees.insert_one({
+            "name": nm, "email": f"{_slugify(nm)}@blubridge.dev",
+            "role": roles[idx % 3], "team": teams[idx % 3],
+            "employee_status": "active", "joining_date": "2026-07-01",
+            "college": "Sample University", "nirf_rank": str(random.randint(1, 50)),
+            "degree": "B.Tech", "passing_year": "2026", "linkedin_id": "",
+            "round_scores": {}, "custom_fields": cf, "scores": emp_scores,
+            "created_at": now, "updated_at": now,
+            "sample": True, "sample_tag": SAMPLE_TAG})
+    return {"success": True, "fields": len(fields), "rounds": len(rdefs),
+            "employees": len(names)}
+
+
 # ─────────────────────── Attach ──────────────────────────────────────────
 
 def attach(app, db, require_auth):
@@ -1211,4 +1891,18 @@ def attach(app, db, require_auth):
     _db = db
     _require_auth = require_auth
     app.include_router(ts_router)
+
+    async def _ensure_ts_indexes():
+        try:
+            await db.ts_field_defs.create_index("field_id", unique=True)
+            await db.ts_field_defs.create_index("status")
+            await db.ts_rounds.create_index("display_order")
+            await db.ts_rounds.create_index("status")
+            await db.ts_score_audit.create_index(
+                [("employee_id", 1), ("round_id", 1), ("at", -1)])
+            await db.ts_config_history.create_index(
+                [("entity", 1), ("entity_id", 1), ("at", -1)])
+        except Exception as e:  # noqa: BLE001
+            _logger.warning("ts index ensure failed: %s", e)
+    app.add_event_handler("startup", _ensure_ts_indexes)
     _logger.info("Team Score module attached at /api/team-score")
