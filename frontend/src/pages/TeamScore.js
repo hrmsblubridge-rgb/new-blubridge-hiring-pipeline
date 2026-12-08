@@ -218,7 +218,7 @@ export default function TeamScore() {
                         <button onClick={() => setShowConfig(true)} data-testid="ts-configure-fields" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm font-medium"><Gear size={15} />Configure Employee Fields</button>
                         <button onClick={() => { setEditingEmp(null); setShowEmp(true); }} data-testid="ts-add-emp" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium"><Plus size={15} />Add Employee</button>
                         <button onClick={() => setShowRounds(true)} data-testid="ts-add-round" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium"><Plus size={15} />Add Round</button>
-                        <button onClick={compare} disabled={selected.size < 2} data-testid="ts-compare" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white text-sm font-medium"><ChartBar size={15} />Compare Selected</button>
+                        <button onClick={compare} disabled={selected.size < 2} data-testid="ts-compare" className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-sm font-medium transition-colors"><ChartBar size={15} />Compare Selected</button>
                     </div>
                 </div>
 
