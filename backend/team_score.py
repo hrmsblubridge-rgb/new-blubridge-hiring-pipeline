@@ -872,7 +872,7 @@ async def import_team_scores(
     unnamed rows and the first 10 named rows so admins can validate the
     mapping before committing.
     """
-    await _require_auth(request)
+    importer = await _require_auth(request)
     raw = await file.read()
     filename = (file.filename or "").lower()
     rows: list = []
@@ -917,6 +917,11 @@ async def import_team_scores(
     round_idx: list = []  # list of (col_index, round_name_verbatim)
     base_dupes: list = []  # (header, col_index) when two headers map to the same base field
     unmapped_blank_headers: list = []  # col_indexes with blank header but data below
+    # iter181 — resolve active custom-field columns by their label so imported
+    # custom values persist to stable field IDs (not treated as round columns).
+    active_cf_defs = await _db.ts_field_defs.find({"status": "active"}).to_list(None)
+    cf_key_map = {_header_key(f["label"]): f for f in active_cf_defs}
+    cf_idx: list = []
     for i, h in enumerate(headers):
         key = _header_key(h)
         if not h:
@@ -934,7 +939,11 @@ async def import_team_scores(
             else:
                 base_idx[fld] = i
             continue
-        # iter135 — treat ENTIRE header as the round name. No bracket
+        # iter181 — active custom fields resolve to their stable field_id.
+        if key in cf_key_map:
+            cf_idx.append((i, cf_key_map[key]))
+            continue
+        # iter135 — otherwise treat ENTIRE header as the round name. No bracket
         # parsing, no splitting, no total-score extraction.
         round_idx.append((i, h.strip()))
 
@@ -995,6 +1004,20 @@ async def import_team_scores(
             except (TypeError, ValueError):
                 continue
 
+        # iter181 — validate & collect active custom-field values (by field_id).
+        custom_vals = {}
+        for ci, fdef in cf_idx:
+            cv = r[ci]
+            if _is_blank(cv):
+                continue
+            nv, cerr = _validate_value(fdef, cv.strip() if isinstance(cv, str) else cv)
+            if cerr:
+                row_errors.append({"row": header_row_idx + 1 + row_offset,
+                                   "field": fdef["label"], "error": cerr})
+                continue
+            if nv is not None:
+                custom_vals[fdef["field_id"]] = nv
+
         if not str(nm or "").strip():
             # iter156 — unnamed rows are kept for admin review.
             unnamed_docs.append({
@@ -1033,6 +1056,8 @@ async def import_team_scores(
             "degree": str(_at("degree") or "").strip(),
             "passing_year": str(_at("passing_year") or "").strip(),
             "round_scores": scores,
+            "custom_fields": custom_vals,
+            "scores": {},
             "raw_columns": raw_columns,
             "import_key": _import_key(team_val, str(nm), joining_norm, _at("s_no")),
             "created_at": _now(),
@@ -1135,7 +1160,8 @@ async def import_team_scores(
     existing_by_key = {}
     if import_keys:
         async for r in _db.ts_employees.find({"import_key": {"$in": import_keys}},
-                                             {"import_key": 1, "created_at": 1, "_id": 1}):
+                                             {"import_key": 1, "created_at": 1, "_id": 1,
+                                              "scores": 1, "custom_fields": 1}):
             existing_by_key[r["import_key"]] = r
 
     ops = []
@@ -1149,6 +1175,11 @@ async def import_team_scores(
         prior = existing_by_key.get(key)
         if prior:
             doc["created_at"] = prior.get("created_at", doc["created_at"])
+            # Preserve data NOT present in this sheet: merge custom fields and
+            # keep existing versioned scores (round scores applied in post-pass).
+            doc["custom_fields"] = {**(prior.get("custom_fields") or {}),
+                                    **(doc.get("custom_fields") or {})}
+            doc["scores"] = prior.get("scores") or {}
         ops.append(ReplaceOne({"import_key": key}, doc, upsert=True))
 
     inserted = updated = 0
@@ -1162,6 +1193,56 @@ async def import_team_scores(
         # re-run of the same file reports `updated == len(named_docs)`.
         updated = res.matched_count
 
+    # iter181 — land imported round scores in the CURRENT versioned per-round-id
+    # model (ts_employees.scores) the table/analytics/export read from, and
+    # write an audit event per changed score. Unknown round names are NOT
+    # auto-resolved into the model (they remain legacy round_scores only).
+    imported_scores = 0
+    if import_keys:
+        round_meta = {}
+        async for r in _db.ts_rounds.find({}):
+            vers = r.get("versions") or [{"version": 1}]
+            round_meta[r["round_name"].lower()] = {
+                "id": str(r["_id"]),
+                "version": r.get("current_version", vers[-1].get("version", 1)),
+                "max": _round_current_max(r)}
+        key_to_emp = {}
+        async for e in _db.ts_employees.find({"import_key": {"$in": import_keys}},
+                                             {"import_key": 1, "scores": 1}):
+            key_to_emp[e["import_key"]] = (e["_id"], e.get("scores") or {})
+        from pymongo import UpdateOne as _UpdOne
+        score_ops, audit_events = [], []
+        for doc in named_docs:
+            tup = key_to_emp.get(doc.get("import_key"))
+            if not tup:
+                continue
+            eid, existing_scores = tup
+            new_scores = dict(existing_scores)
+            changed = False
+            for rn, sv in (doc.get("round_scores") or {}).items():
+                rm = round_meta.get(rn.lower())
+                if not rm:
+                    continue
+                prev = existing_scores.get(rm["id"]) or {}
+                prev_score = prev.get("score")
+                new_scores[rm["id"]] = {"score": sv, "version": rm["version"],
+                                        "max_score": rm["max"], "updated_at": _now(),
+                                        "updated_by": importer}
+                if prev_score != sv:
+                    changed = True
+                    audit_events.append({
+                        "employee_id": str(eid), "round_id": rm["id"], "round_name": rn,
+                        "version": rm["version"], "prev_score": prev_score, "new_score": sv,
+                        "prev_max": prev.get("max_score"), "new_max": rm["max"],
+                        "editor": importer, "reason": f"Imported from spreadsheet ({file.filename})",
+                        "kind": "initial" if prev_score is None else "correction", "at": _now()})
+                    imported_scores += 1
+            if changed:
+                score_ops.append(_UpdOne({"_id": eid}, {"$set": {"scores": new_scores}}))
+        if score_ops:
+            await _db.ts_employees.bulk_write(score_ops, ordered=False)
+        if audit_events:
+            await _db.ts_score_audit.insert_many(audit_events)
     # Unnamed rows: soft-supersede any previously-captured review rows that
     # are NOT present in this upload, then upsert each current one by its
     # `source_row_index`. No collection-wide deletes; the `/unnamed`
@@ -1351,6 +1432,7 @@ def _field_public(f: dict) -> dict:
         "type": f.get("type"), "required": bool(f.get("required")),
         "status": f.get("status", "active"),
         "display_order": f.get("display_order", 0),
+        "show_in_table": f.get("show_in_table", True),
         "options": f.get("options") or [],
         "sample": bool(f.get("sample")),
         "created_at": f.get("created_at"), "updated_at": f.get("updated_at"),
@@ -1530,6 +1612,7 @@ class FieldDefIn(BaseModel):
     type: str
     required: Optional[bool] = False
     display_order: Optional[int] = None
+    show_in_table: Optional[bool] = True
     options: Optional[list] = None
     field_id: Optional[str] = None
 
@@ -1538,6 +1621,7 @@ class FieldUpdateIn(BaseModel):
     label: Optional[str] = None
     required: Optional[bool] = None
     display_order: Optional[int] = None
+    show_in_table: Optional[bool] = None
     options: Optional[list] = None
     type: Optional[str] = None
 
@@ -1590,6 +1674,7 @@ async def create_field(body: FieldDefIn, request: Request):
     doc = {"field_id": fid, "label": label, "type": t,
            "required": bool(body.required), "status": "active",
            "display_order": int(order),
+           "show_in_table": bool(body.show_in_table) if body.show_in_table is not None else True,
            "options": _norm_options(body.options) if t in _OPTION_TYPES else [],
            "created_at": _now(), "updated_at": _now()}
     await _db.ts_field_defs.insert_one(doc)
@@ -1613,6 +1698,9 @@ async def update_field(field_id: str, body: FieldUpdateIn, request: Request):
         changes["required"] = upd["required"]
     if body.display_order is not None:
         upd["display_order"] = int(body.display_order)
+    if body.show_in_table is not None:
+        upd["show_in_table"] = bool(body.show_in_table)
+        changes["show_in_table"] = upd["show_in_table"]
     if body.options is not None and f.get("type") in _OPTION_TYPES:
         upd["options"] = _norm_options(body.options)
     if body.type is not None and body.type.strip().lower() != f.get("type"):
@@ -1662,6 +1750,7 @@ async def duplicate_field(field_id: str, request: Request):
     doc = {"field_id": fid, "label": f["label"] + " (Copy)", "type": f["type"],
            "required": bool(f.get("required")), "status": "active",
            "display_order": ((last or {}).get("display_order", 0)) + 1,
+           "show_in_table": f.get("show_in_table", True),
            "options": f.get("options") or [],
            "created_at": _now(), "updated_at": _now()}
     await _db.ts_field_defs.insert_one(doc)

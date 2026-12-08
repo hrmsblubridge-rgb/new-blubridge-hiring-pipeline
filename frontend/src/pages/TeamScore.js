@@ -46,7 +46,6 @@ const displayCustom = (field, val) => {
     if (field.type === 'date') return fmtDate(val);
     return String(val);
 };
-const empTotal = (e) => Object.values(e.scores || {}).reduce((a, s) => a + (s && s.score != null ? s.score : 0), 0);
 
 export default function TeamScore() {
     const navigate = useNavigate();
@@ -108,6 +107,7 @@ export default function TeamScore() {
     const totalPages = Math.max(1, Math.ceil(employees.length / pageSize));
     const curPage = Math.min(page, totalPages);
     const paged = employees.slice((curPage - 1) * pageSize, curPage * pageSize);
+    const tableFields = fields.filter(f => f.show_in_table !== false);
 
     const toggleSel = (id) => setSelected(p => { const n = new Set(p); n.has(id) ? n.delete(id) : n.add(id); return n; });
     const toggleSelAll = (ids) => setSelected(p => {
@@ -236,14 +236,13 @@ export default function TeamScore() {
                                 <ThFix left={L.actions} w="96px" testid="ts-th-actions">Actions</ThFix>
                                 <ThFix left={L.team} w="150px" testid="ts-th-team">Team</ThFix>
                                 <ThFix left={L.name} w="190px" divider testid="ts-th-name">Name</ThFix>
-                                {fields.map(f => <th key={f.field_id} data-testid={`ts-th-field-${f.field_id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-slate-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[120px]">{f.label}</th>)}
+                                {tableFields.map(f => <th key={f.field_id} data-testid={`ts-th-field-${f.field_id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-slate-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[120px]">{f.label}</th>)}
                                 {rounds.map(r => <th key={r.id} data-testid={`ts-th-round-${r.id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-slate-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[100px]">{r.round_name} ({r.max_score})</th>)}
-                                <th data-testid="ts-th-total" className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-emerald-50 border-b border-slate-200 sticky top-0 z-[3]">Total</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {loading && <tr><td colSpan={fields.length + rounds.length + 6} className="text-center py-10 text-slate-400">Loading…</td></tr>}
-                            {!loading && employees.length === 0 && <tr><td colSpan={fields.length + rounds.length + 6} className="text-center py-10 text-slate-400">No employees match the current filters.</td></tr>}
+                            {loading && <tr><td colSpan={tableFields.length + rounds.length + 5} className="text-center py-10 text-slate-400">Loading…</td></tr>}
+                            {!loading && employees.length === 0 && <tr><td colSpan={tableFields.length + rounds.length + 5} className="text-center py-10 text-slate-400">No employees match the current filters.</td></tr>}
                             {!loading && paged.map(e => {
                                 const active = (e.employee_status || 'active') === 'active';
                                 const sel = selected.has(e.id);
@@ -265,12 +264,11 @@ export default function TeamScore() {
                                         </TdFix>
                                         <TdFix left={L.team} w="150px" bg={cellBg}><span className="text-slate-600">{e.team || '–'}</span></TdFix>
                                         <TdFix left={L.name} w="190px" divider bg={cellBg}><span className="font-medium text-slate-900">{e.name || '–'}</span></TdFix>
-                                        {fields.map(f => <td key={f.field_id} data-testid={`ts-cell-${e.id}-${f.field_id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-600">{displayCustom(f, (e.custom_fields || {})[f.field_id])}</td>)}
+                                        {tableFields.map(f => <td key={f.field_id} data-testid={`ts-cell-${e.id}-${f.field_id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-600">{displayCustom(f, (e.custom_fields || {})[f.field_id])}</td>)}
                                         {rounds.map(r => {
                                             const sc = (e.scores || {})[r.id];
                                             return <td key={r.id} data-testid={`ts-cell-${e.id}-round-${r.id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-700">{sc && sc.score != null ? sc.score : '–'}</td>;
                                         })}
-                                        <td data-testid={`ts-cell-${e.id}-total`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 font-semibold text-emerald-700 bg-emerald-50/40">{empTotal(e)}</td>
                                     </tr>
                                 );
                             })}
@@ -392,9 +390,8 @@ function ComparisonModal({ initialIds, allEmployees, onClose }) {
                             <div key={e.id} className="border border-slate-200 rounded-xl p-3" data-testid={`ts-compare-card-${e.id}`}>
                                 <div className="flex items-center gap-2 mb-2"><span className={`w-3 h-3 rounded-full ${CMP_COLORS[i % CMP_COLORS.length]}`} /><span className="font-semibold text-slate-800 truncate">{e.name}</span></div>
                                 <div className="text-xs text-slate-400 mb-2">{e.team || '—'} · {e.role || '—'}</div>
-                                <div className="grid grid-cols-3 gap-1 text-center">
-                                    <div><div className={`text-lg font-bold ${CMP_TEXT[i % CMP_TEXT.length]}`}>{e.avg_percentage != null ? `${e.avg_percentage}%` : 'N/A'}</div><div className="text-[10px] uppercase text-slate-400">Avg</div></div>
-                                    <div><div className="text-lg font-bold text-slate-700">{e.total_recorded}</div><div className="text-[10px] uppercase text-slate-400">Total</div></div>
+                                <div className="grid grid-cols-2 gap-1 text-center">
+                                    <div><div className={`text-lg font-bold ${CMP_TEXT[i % CMP_TEXT.length]}`}>{e.avg_percentage != null ? `${e.avg_percentage}%` : 'N/A'}</div><div className="text-[10px] uppercase text-slate-400">Avg %</div></div>
                                     <div><div className="text-lg font-bold text-slate-700">{e.recorded_rounds}</div><div className="text-[10px] uppercase text-slate-400">Rounds</div></div>
                                 </div>
                             </div>
@@ -530,8 +527,7 @@ function EmployeeDetailModal({ empId, onClose, onEdit }) {
                                 <Stat label="Joining Date" value={fmtDate(emp.joining_date)} />
                                 <Stat label="Degree" value={emp.degree || '—'} />
                             </div>
-                            <div className="grid grid-cols-3 gap-3">
-                                <BigStat label="Total Recorded" value={emp.analytics.total_recorded} />
+                            <div className="grid grid-cols-2 gap-3">
                                 <BigStat label="Avg %" value={emp.analytics.avg_percentage != null ? `${emp.analytics.avg_percentage}%` : 'N/A'} />
                                 <BigStat label="Rounds Recorded" value={emp.analytics.recorded_rounds} />
                             </div>
@@ -779,6 +775,7 @@ function ConfigureFieldsModal({ onClose, onChanged }) {
 
     const shown = list.filter(f => tab === 'archived' ? f.status === 'archived' : f.status !== 'archived');
     const setStatus = async (f, status) => { try { await ax('post', `/fields/${f.field_id}/status`, { status }); await load(); onChanged(); } catch (e) { toast.error('Failed'); } };
+    const setShow = async (f, val) => { try { await ax('put', `/fields/${f.field_id}`, { show_in_table: val }); await load(); onChanged(); } catch (e) { toast.error('Failed'); } };
     const duplicate = async (f) => { try { await ax('post', `/fields/${f.field_id}/duplicate`); await load(); onChanged(); toast.success('Field duplicated'); } catch (e) { toast.error('Failed'); } };
     const move = async (idx, dir) => {
         const arr = [...shown]; const j = idx + dir; if (j < 0 || j >= arr.length) return;
@@ -817,8 +814,9 @@ function ConfigureFieldsModal({ onClose, onChanged }) {
                             <div className="text-xs text-slate-400 mt-0.5">{f.field_id}{OPTION_TYPES.includes(f.type) && f.options?.length ? ` · ${f.options.map(o => o.label).join(', ')}` : ''}</div>
                         </div>
                         {tab === 'active' ? (
-                            <div className="flex items-center gap-1">
-                                <Toggle on={f.status === 'active'} onToggle={() => setStatus(f, f.status === 'active' ? 'inactive' : 'active')} testid={`ts-config-toggle-${f.field_id}`} />
+                            <div className="flex items-center gap-2">
+                                <span className="flex items-center gap-1 text-[10px] uppercase text-slate-400">Table<Toggle on={f.show_in_table !== false} onToggle={() => setShow(f, f.show_in_table === false)} testid={`ts-config-show-${f.field_id}`} /></span>
+                                <span className="flex items-center gap-1 text-[10px] uppercase text-slate-400">Active<Toggle on={f.status === 'active'} onToggle={() => setStatus(f, f.status === 'active' ? 'inactive' : 'active')} testid={`ts-config-toggle-${f.field_id}`} /></span>
                                 <IconBtn onClick={() => setEditing(f)} testid={`ts-config-edit-${f.field_id}`} title="Edit" className="text-sky-600 hover:bg-sky-50"><PencilSimple size={15} /></IconBtn>
                                 <IconBtn onClick={() => duplicate(f)} testid={`ts-config-dup-${f.field_id}`} title="Duplicate" className="text-slate-500 hover:bg-slate-100"><Copy size={15} /></IconBtn>
                                 <IconBtn onClick={() => setStatus(f, 'archived')} testid={`ts-config-archive-${f.field_id}`} title="Archive" className="text-rose-500 hover:bg-rose-50"><Archive size={15} /></IconBtn>
@@ -838,6 +836,7 @@ function FieldEditor({ field, onCancel, onSaved }) {
     const [label, setLabel] = useState(field.label || '');
     const [type, setType] = useState(field.type || 'text');
     const [required, setRequired] = useState(!!field.required);
+    const [showInTable, setShowInTable] = useState(field.show_in_table !== false);
     const [options, setOptions] = useState((field.options || []).map(o => o.label));
     const [busy, setBusy] = useState(false);
     const save = async () => {
@@ -845,8 +844,8 @@ function FieldEditor({ field, onCancel, onSaved }) {
         setBusy(true);
         try {
             const opts = OPTION_TYPES.includes(type) ? options.map(o => o.trim()).filter(Boolean) : undefined;
-            if (isNew) await ax('post', '/fields', { label, type, required, options: opts });
-            else await ax('put', `/fields/${field.field_id}`, { label, required, options: opts, type });
+            if (isNew) await ax('post', '/fields', { label, type, required, options: opts, show_in_table: showInTable });
+            else await ax('put', `/fields/${field.field_id}`, { label, required, options: opts, type, show_in_table: showInTable });
             toast.success(isNew ? 'Field created' : 'Field updated');
             onSaved();
         } catch (e) { toast.error(e.response?.data?.detail || 'Failed'); }
@@ -864,6 +863,7 @@ function FieldEditor({ field, onCancel, onSaved }) {
                 </Field>
             )}
             <label className="flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={required} onChange={e => setRequired(e.target.checked)} data-testid="ts-field-required" className="accent-emerald-600 w-4 h-4" />Required field</label>
+            <label className="flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={showInTable} onChange={e => setShowInTable(e.target.checked)} data-testid="ts-field-show-in-table" className="accent-emerald-600 w-4 h-4" />Show in main table</label>
             <div className="flex justify-end gap-2">
                 <button onClick={onCancel} className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-white text-sm">Cancel</button>
                 <button onClick={save} disabled={busy} data-testid="ts-field-save" className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm disabled:opacity-60">{busy && <CircleNotch size={14} className="animate-spin" />}Save</button>
