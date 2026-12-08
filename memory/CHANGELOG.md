@@ -48,3 +48,19 @@ monitoring only). Not deployed to production (awaiting user approval).
 - Preview DB switched to `hiring_ai_testing` per user choice (existing screens now show test data;
   can be switched back on request). Dev admin password in that DB set to `Admin User`/`Admin User`.
 - Demo campaign seeded: `/assessment/6b0ffc9bf3bf4544bd5bb2b1` (candidate demo.candidate@test.dev).
+
+---
+
+## 2026-12-08 — Team Score: Per-Round Attendance Date (dev only, iter182)
+- Added optional per-round "Require Attendance Date". When ON, recording a score
+  (incl. 0) requires a valid attendance date; blank score needs none; historical
+  scores keep their original version/date. Toggling the setting versions the round.
+- Main table shows the Date column immediately before the Score column for
+  date-required rounds; CSV/XLSX export+import use the same date-before-score
+  layout; detail popup and comparison surface the date. No Total Score anywhere.
+- Fixed a global `.app-shell .text-white` remap that made solid-coloured buttons
+  (Compare Selected/Add Employee/Add Round) unreadable.
+- Tests: backend regression 6/6; curl E2E (validation, zero-vs-NA, CSV+XLSX
+  round-trip, versioning) OK; frontend E2E iter87 A–E + iter89 contrast 100%.
+- Full detail: memory/CHANGELOG_teamscore_iter182.md. DB hiring_ai_testing only;
+  production hr_analytics untouched; no deployment.
