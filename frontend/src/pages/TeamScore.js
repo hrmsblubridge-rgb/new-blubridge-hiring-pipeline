@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { toast } from 'sonner';
@@ -108,6 +108,7 @@ export default function TeamScore() {
     const curPage = Math.min(page, totalPages);
     const paged = employees.slice((curPage - 1) * pageSize, curPage * pageSize);
     const tableFields = fields.filter(f => f.show_in_table !== false);
+    const dateColsCount = useMemo(() => rounds.filter(r => r.require_attendance_date).length, [rounds]);
 
     const toggleSel = (id) => setSelected(p => { const n = new Set(p); n.has(id) ? n.delete(id) : n.add(id); return n; });
     const toggleSelAll = (ids) => setSelected(p => {
@@ -237,12 +238,17 @@ export default function TeamScore() {
                                 <ThFix left={L.team} w="150px" testid="ts-th-team">Team</ThFix>
                                 <ThFix left={L.name} w="190px" divider testid="ts-th-name">Name</ThFix>
                                 {tableFields.map(f => <th key={f.field_id} data-testid={`ts-th-field-${f.field_id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-slate-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[120px]">{f.label}</th>)}
-                                {rounds.map(r => <th key={r.id} data-testid={`ts-th-round-${r.id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-slate-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[100px]">{r.round_name} ({r.max_score})</th>)}
+                                {rounds.map(r => (
+                                    <Fragment key={r.id}>
+                                        {r.require_attendance_date && <th data-testid={`ts-th-round-date-${r.id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-amber-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[110px]">{r.round_name} Date</th>}
+                                        <th data-testid={`ts-th-round-${r.id}`} className="px-3 py-2.5 text-left font-semibold whitespace-nowrap bg-slate-50 border-b border-slate-200 sticky top-0 z-[3] min-w-[100px]">{r.round_name} ({r.max_score})</th>
+                                    </Fragment>
+                                ))}
                             </tr>
                         </thead>
                         <tbody>
-                            {loading && <tr><td colSpan={tableFields.length + rounds.length + 5} className="text-center py-10 text-slate-400">Loading…</td></tr>}
-                            {!loading && employees.length === 0 && <tr><td colSpan={tableFields.length + rounds.length + 5} className="text-center py-10 text-slate-400">No employees match the current filters.</td></tr>}
+                            {loading && <tr><td colSpan={tableFields.length + rounds.length + dateColsCount + 5} className="text-center py-10 text-slate-400">Loading…</td></tr>}
+                            {!loading && employees.length === 0 && <tr><td colSpan={tableFields.length + rounds.length + dateColsCount + 5} className="text-center py-10 text-slate-400">No employees match the current filters.</td></tr>}
                             {!loading && paged.map(e => {
                                 const active = (e.employee_status || 'active') === 'active';
                                 const sel = selected.has(e.id);
@@ -267,7 +273,12 @@ export default function TeamScore() {
                                         {tableFields.map(f => <td key={f.field_id} data-testid={`ts-cell-${e.id}-${f.field_id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-600">{displayCustom(f, (e.custom_fields || {})[f.field_id])}</td>)}
                                         {rounds.map(r => {
                                             const sc = (e.scores || {})[r.id];
-                                            return <td key={r.id} data-testid={`ts-cell-${e.id}-round-${r.id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-700">{sc && sc.score != null ? sc.score : '–'}</td>;
+                                            return (
+                                                <Fragment key={r.id}>
+                                                    {r.require_attendance_date && <td data-testid={`ts-cell-${e.id}-round-date-${r.id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-600">{sc && sc.attendance_date ? fmtDate(sc.attendance_date) : 'N/A'}</td>}
+                                                    <td data-testid={`ts-cell-${e.id}-round-${r.id}`} className="px-3 py-2.5 whitespace-nowrap border-b border-slate-100 text-slate-700">{sc && sc.score != null ? sc.score : '–'}</td>
+                                                </Fragment>
+                                            );
                                         })}
                                     </tr>
                                 );
@@ -448,7 +459,7 @@ function ComparisonModal({ initialIds, allEmployees, onClose }) {
                                     {data.rounds.map(r => (
                                         <tr key={r.round_id} data-testid={`ts-compare-trow-${r.round_id}`} className="border-t border-slate-100">
                                             <td className="px-3 py-2 text-slate-700">{r.round_name}{r.status !== 'active' && <span className="ml-1 text-[10px] text-slate-400">({r.archived ? 'archived' : 'inactive'})</span>}</td>
-                                            {r.cells.map(c => <td key={c.employee_id} className={`px-3 py-2 ${c.score == null ? 'text-slate-300' : 'text-slate-800 font-medium'}`}>{mode === 'raw' ? cellRaw(c) : cellPct(c)}</td>)}
+                                            {r.cells.map(c => <td key={c.employee_id} className={`px-3 py-2 ${c.score == null ? 'text-slate-300' : 'text-slate-800 font-medium'}`}>{mode === 'raw' ? cellRaw(c) : cellPct(c)}{r.require_attendance_date && c.score != null && <div className="text-[10px] text-slate-400 font-normal" data-testid={`ts-compare-date-${r.round_id}-${c.employee_id}`}>{c.attendance_date ? fmtDate(c.attendance_date) : 'N/A'}</div>}</td>)}
                                         </tr>
                                     ))}
                                     <tr className="border-t-2 border-slate-200 bg-slate-50 font-semibold">
@@ -573,6 +584,11 @@ function EmployeeDetailModal({ empId, onClose, onEdit }) {
                                                     : <span className="text-slate-400 font-medium" data-testid={`ts-detail-na-${r.round_id}`}>N/A</span>}
                                             </div>
                                         </div>
+                                        {(r.require_attendance_date || r.attendance_date) && (
+                                            <div className="mt-1.5 text-xs text-slate-500" data-testid={`ts-detail-date-${r.round_id}`}>
+                                                Attendance date: <span className={r.attendance_date ? 'text-slate-700 font-medium' : 'text-slate-400'}>{r.attendance_date ? fmtDate(r.attendance_date) : 'N/A'}</span>
+                                            </div>
+                                        )}
                                         {histByRound[r.round_id]?.length > 0 && (
                                             <div className="mt-2 pt-2 border-t border-slate-100 space-y-1" data-testid={`ts-detail-history-${r.round_id}`}>
                                                 {histByRound[r.round_id].map((h, i) => (
@@ -655,8 +671,8 @@ function EmployeeModal({ fields, rounds, editing, onClose, onChanged }) {
     const [cf, setCf] = useState(() => ({ ...(editing?.custom_fields || {}) }));
     const [pairs, setPairs] = useState(() => {
         const s = editing?.scores || {};
-        const list = Object.entries(s).filter(([, v]) => v && v.score != null).map(([rid, v]) => ({ round_id: rid, score: String(v.score) }));
-        return list.length ? list : [{ round_id: '', score: '' }];
+        const list = Object.entries(s).filter(([, v]) => v && v.score != null).map(([rid, v]) => ({ round_id: rid, score: String(v.score), attendance_date: v.attendance_date || '' }));
+        return list.length ? list : [{ round_id: '', score: '', attendance_date: '' }];
     });
 
     const setCustom = (fid, v) => setCf(p => ({ ...p, [fid]: v }));
@@ -671,10 +687,11 @@ function EmployeeModal({ fields, rounds, editing, onClose, onChanged }) {
                 if (v === undefined || v === '' || v === null || (Array.isArray(v) && !v.length)) return toast.error(`${f.label} is required`);
             }
         }
-        const scores = pairs.filter(p => p.round_id && p.score !== '').map(p => ({ round_id: p.round_id, score: parseFloat(p.score) }));
+        const scores = pairs.filter(p => p.round_id && p.score !== '').map(p => ({ round_id: p.round_id, score: parseFloat(p.score), attendance_date: p.attendance_date || null }));
         for (const p of scores) {
             const r = rounds.find(x => x.id === p.round_id);
             if (r && (p.score < 0 || p.score > r.max_score)) return toast.error(`Score for ${r.round_name} must be 0–${r.max_score}`);
+            if (r && r.require_attendance_date && !p.attendance_date) return toast.error(`Attendance date is required for ${r.round_name}`);
         }
         setBusy(true);
         try {
@@ -718,16 +735,18 @@ function EmployeeModal({ fields, rounds, editing, onClose, onChanged }) {
                 </Section>
             )}
 
-            <Section title="Round Scores" action={<button onClick={() => setPairs([...pairs, { round_id: '', score: '' }])} data-testid="ts-emp-add-round" className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-md border border-emerald-600 text-emerald-700 hover:bg-emerald-50"><Plus size={12} />Add Round</button>}>
+            <Section title="Round Scores" hint="Rounds marked with a date require an attendance date when a score is entered" action={<button onClick={() => setPairs([...pairs, { round_id: '', score: '', attendance_date: '' }])} data-testid="ts-emp-add-round" className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-md border border-emerald-600 text-emerald-700 hover:bg-emerald-50"><Plus size={12} />Add Round</button>}>
                 <div className="space-y-2">
                     {pairs.map((p, i) => {
                         const r = rounds.find(x => x.id === p.round_id);
+                        const needDate = !!r?.require_attendance_date;
                         return (
                             <div key={i} className="flex gap-2 items-center" data-testid={`ts-emp-score-row-${i}`}>
                                 <select value={p.round_id} onChange={e => { const c = [...pairs]; c[i].round_id = e.target.value; setPairs(c); }} data-testid={`ts-emp-score-round-${i}`} className={`flex-1 min-w-0 ${inputCls}`}>
                                     <option value="">— select round —</option>
-                                    {availRounds(p.round_id).map(r => <option key={r.id} value={r.id}>{r.round_name} (max {r.max_score})</option>)}
+                                    {availRounds(p.round_id).map(r => <option key={r.id} value={r.id}>{r.round_name} (max {r.max_score}){r.require_attendance_date ? ' · date' : ''}</option>)}
                                 </select>
+                                {needDate && <input value={p.attendance_date || ''} onChange={e => { const c = [...pairs]; c[i].attendance_date = e.target.value; setPairs(c); }} type="date" title="Attendance date" data-testid={`ts-emp-score-date-${i}`} className={`w-40 shrink-0 ${inputCls.replace('w-full ', '')}`} />}
                                 <input value={p.score} onChange={e => { const c = [...pairs]; c[i].score = e.target.value; setPairs(c); }} type="number" step="0.01" min={0} max={r?.max_score} placeholder="Score" data-testid={`ts-emp-score-val-${i}`} className={`w-28 shrink-0 ${inputCls.replace('w-full ', '')}`} />
                                 {pairs.length > 1 && <button onClick={() => setPairs(pairs.filter((_, idx) => idx !== i))} className="text-rose-500 hover:text-rose-600"><X size={16} /></button>}
                             </div>
@@ -879,20 +898,21 @@ function RoundsModal({ onClose, onChanged }) {
     const [name, setName] = useState('');
     const [max, setMax] = useState('');
     const [desc, setDesc] = useState('');
+    const [reqDate, setReqDate] = useState(false);
     const [editing, setEditing] = useState(null);
     const load = useCallback(async () => { const r = await ax('get', '/rounds'); setList(r.data.rounds || []); }, []);
     useEffect(() => { load(); }, [load]);
 
     const shown = list.filter(r => tab === 'archived' ? r.status === 'archived' : r.status !== 'archived');
-    const reset = () => { setEditing(null); setName(''); setMax(''); setDesc(''); };
+    const reset = () => { setEditing(null); setName(''); setMax(''); setDesc(''); setReqDate(false); };
     const submit = async () => {
         if (!name.trim()) return toast.error('Round name required');
         try {
             if (editing) {
-                await ax('put', `/rounds/${editing.id}`, { round_name: name, total_score: parseFloat(max) || 0, description: desc });
-                toast.success('Round updated' + (parseFloat(max) !== editing.max_score ? ' (new max version)' : ''));
+                await ax('put', `/rounds/${editing.id}`, { round_name: name, total_score: parseFloat(max) || 0, description: desc, require_attendance_date: reqDate });
+                toast.success('Round updated' + ((parseFloat(max) !== editing.max_score || reqDate !== !!editing.require_attendance_date) ? ' (new version)' : ''));
             } else {
-                await ax('post', '/rounds', { round_name: name, total_score: parseFloat(max) || 0, description: desc });
+                await ax('post', '/rounds', { round_name: name, total_score: parseFloat(max) || 0, description: desc, require_attendance_date: reqDate });
                 toast.success('Round created');
             }
             reset(); await load(); onChanged();
@@ -911,7 +931,11 @@ function RoundsModal({ onClose, onChanged }) {
                     <Field label="Maximum Score" req><input value={max} onChange={e => setMax(e.target.value)} type="number" step="0.01" data-testid="ts-round-max" className={inputCls} /></Field>
                     <Field label="Description"><input value={desc} onChange={e => setDesc(e.target.value)} data-testid="ts-round-desc" className={inputCls} /></Field>
                 </div>
-                {editing && <p className="text-xs text-amber-600 mt-2">Changing the maximum creates a new version; past scores keep their original maximum.</p>}
+                {editing && <p className="text-xs text-amber-600 mt-2">Changing the maximum or the attendance-date setting creates a new version; past scores keep their original configuration.</p>}
+                <label className="flex items-start gap-2 text-sm text-slate-700 mt-3" data-testid="ts-round-reqdate-wrap">
+                    <input type="checkbox" checked={reqDate} onChange={e => setReqDate(e.target.checked)} data-testid="ts-round-reqdate" className="accent-emerald-600 w-4 h-4 mt-0.5" />
+                    <span>Require Attendance Date<span className="block text-xs text-slate-400 font-normal">When enabled, an attendance date is required whenever a new score is recorded for this round.</span></span>
+                </label>
                 <div className="flex justify-end gap-2 mt-3">
                     {editing && <button onClick={reset} className="px-3 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm">Cancel</button>}
                     <button onClick={submit} data-testid="ts-round-submit" className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm">{editing ? 'Update Round' : 'Add Round'}</button>
@@ -935,6 +959,7 @@ function RoundsModal({ onClose, onChanged }) {
                                 <span className="font-medium text-slate-800">{r.round_name}</span>
                                 <span className="text-[10px] uppercase bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded">max {r.max_score}</span>
                                 {r.current_version > 1 && <span className="text-[10px] uppercase bg-indigo-100 text-indigo-600 px-1.5 py-0.5 rounded">v{r.current_version}</span>}
+                                {r.require_attendance_date && <span className="text-[10px] uppercase bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded" data-testid={`ts-round-datebadge-${r.id}`}>Date</span>}
                                 {r.status === 'inactive' && <span className="text-[10px] uppercase bg-slate-200 text-slate-600 px-1.5 py-0.5 rounded">Inactive</span>}
                             </div>
                             {r.description && <div className="text-xs text-slate-400 mt-0.5">{r.description}</div>}
@@ -942,7 +967,7 @@ function RoundsModal({ onClose, onChanged }) {
                         {tab === 'active' ? (
                             <div className="flex items-center gap-1">
                                 <Toggle on={r.status === 'active'} onToggle={() => setStatus(r, r.status === 'active' ? 'inactive' : 'active')} testid={`ts-round-toggle-${r.id}`} />
-                                <IconBtn onClick={() => { setEditing(r); setName(r.round_name); setMax(String(r.max_score)); setDesc(r.description || ''); }} testid={`ts-round-edit-${r.id}`} title="Edit" className="text-sky-600 hover:bg-sky-50"><PencilSimple size={15} /></IconBtn>
+                                <IconBtn onClick={() => { setEditing(r); setName(r.round_name); setMax(String(r.max_score)); setDesc(r.description || ''); setReqDate(!!r.require_attendance_date); }} testid={`ts-round-edit-${r.id}`} title="Edit" className="text-sky-600 hover:bg-sky-50"><PencilSimple size={15} /></IconBtn>
                                 <IconBtn onClick={() => duplicate(r)} testid={`ts-round-dup-${r.id}`} title="Duplicate" className="text-slate-500 hover:bg-slate-100"><Copy size={15} /></IconBtn>
                                 <IconBtn onClick={() => setStatus(r, 'archived')} testid={`ts-round-archive-${r.id}`} title="Archive" className="text-rose-500 hover:bg-rose-50"><Archive size={15} /></IconBtn>
                             </div>

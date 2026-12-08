@@ -116,12 +116,47 @@ def _format_joining_date_display(value) -> str:
     return s
 
 
+# ─────────────────────── Attendance-date helpers ─────────────────────────
+
+def _coerce_date(value):
+    """Return a normalized YYYY-MM-DD calendar date, or None if the value is
+    blank OR not a valid calendar date. No timezone math — pure calendar
+    date, so a selected day never shifts to the previous/next day."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    s = str(value).strip().split("T")[0].split(" ")[0]
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_attendance_date(value):
+    """Raising variant used by API paths. None for blank, 400 for invalid."""
+    if value in (None, ""):
+        return None
+    norm = _coerce_date(value)
+    if norm is None:
+        raise HTTPException(status_code=400,
+                            detail=f"Invalid attendance date: {value!r} (use YYYY-MM-DD)")
+    return norm
+
+
 # ─────────────────────── Pydantic models ─────────────────────────────────
 
 class RoundIn(BaseModel):
     round_name: str
     total_score: float
     description: Optional[str] = None
+    require_attendance_date: Optional[bool] = None
 
 
 class EmployeeIn(BaseModel):
@@ -169,23 +204,27 @@ async def create_round(body: RoundIn, request: Request):
     if existing:
         raise HTTPException(status_code=409, detail="Round already exists")
     mx = float(body.total_score or 0)
+    req_date = bool(body.require_attendance_date)
     last = await _db.ts_rounds.find_one(sort=[("display_order", -1)])
     order = ((last or {}).get("display_order", 0)) + 1
     doc = {
         "round_name": name,
         "description": body.description or "",
         "total_score": mx,
+        "require_attendance_date": req_date,
         "status": "active",
         "display_order": order,
         "current_version": 1,
-        "versions": [{"version": 1, "max_score": mx, "created_at": _now()}],
+        "versions": [{"version": 1, "max_score": mx,
+                      "require_attendance_date": req_date, "created_at": _now()}],
         "created_at": _now(),
         "updated_at": _now(),
     }
     res = await _db.ts_rounds.insert_one(doc)
     doc["_id"] = res.inserted_id
     await _log_config("round", res.inserted_id, "created",
-                      {"name": name, "max_score": mx}, editor)
+                      {"name": name, "max_score": mx,
+                       "require_attendance_date": req_date}, editor)
     return _round_public(doc)
 
 
@@ -217,8 +256,10 @@ async def update_round(round_id: str, body: RoundIn, request: Request):
                           {"from": old_name, "to": new_name}, editor)
     doc = await _db.ts_rounds.find_one({"_id": doc["_id"]})
     new_max = float(body.total_score or 0)
-    if new_max != _round_current_max(doc):
-        await _apply_max_score(doc, new_max, editor)
+    new_req = body.require_attendance_date  # None → leave unchanged
+    cur_req = _round_current_req_date(doc)
+    if new_max != _round_current_max(doc) or (new_req is not None and bool(new_req) != cur_req):
+        await _apply_round_config(doc, new_max, new_req, editor)
         doc = await _db.ts_rounds.find_one({"_id": doc["_id"]})
     return {**_round_public(doc), "success": True}
 
@@ -434,7 +475,8 @@ async def create_employee(body: EmployeeIn, request: Request):
             rdoc = await _db.ts_rounds.find_one({"_id": _oid(rid)})
             if rdoc:
                 await _apply_score(persisted, rdoc, (s or {}).get("score"), editor,
-                                   reason="Initial entry via Add Employee")
+                                   reason="Initial entry via Add Employee",
+                                   attendance_date=(s or {}).get("attendance_date"))
     persisted = await _db.ts_employees.find_one({"_id": persisted["_id"]})
     persisted["id"] = str(persisted.pop("_id"))
     return persisted
@@ -483,7 +525,8 @@ async def update_employee(emp_id: str, body: EmployeeIn, request: Request):
             rdoc = await _db.ts_rounds.find_one({"_id": _oid(rid)})
             if rdoc:
                 await _apply_score(emp, rdoc, (s or {}).get("score"), editor,
-                                   reason="Updated via Edit Employee")
+                                   reason="Updated via Edit Employee",
+                                   attendance_date=(s or {}).get("attendance_date"))
                 emp = await _db.ts_employees.find_one({"_id": _oid(emp_id)})
     # iter139 — consolidate any OTHER rows sharing this email so the
     # edited row remains the sole survivor (case-insensitive).
@@ -605,8 +648,15 @@ async def _collect_export_rows(filter_q: dict, historical: bool = False,
             label = f"{label} [{r.get('status')}]"
         return label if t is None else f"{label}({t})"
 
+    def _date_header(r):
+        return f"{r.get('round_name')} Date (YYYY-MM-DD)"
+
     field_headers = [f.get("label") for f in all_fields]
-    round_headers = [_round_header(r) for r in rounds]
+    round_headers = []
+    for r in rounds:
+        if _round_current_req_date(r):
+            round_headers.append(_date_header(r))
+        round_headers.append(_round_header(r))
     headers = base_cols + field_headers + round_headers
 
     def _fmt_cell(score, total):
@@ -654,6 +704,9 @@ async def _collect_export_rows(filter_q: dict, historical: bool = False,
         for r in rounds:
             rid = str(r["_id"])
             sc = emp_scores.get(rid)
+            if _round_current_req_date(r):
+                adate = sc.get("attendance_date") if sc else None
+                row.append(_format_joining_date_display(adate) if adate else "N/A")
             if sc is not None and sc.get("score") is not None:
                 row.append(_fmt_cell(sc.get("score"), sc.get("max_score") or _round_current_max(r)))
             elif r.get("round_name") in legacy and legacy.get(r["round_name"]) not in (None, ""):
@@ -922,6 +975,26 @@ async def import_team_scores(
     active_cf_defs = await _db.ts_field_defs.find({"status": "active"}).to_list(None)
     cf_key_map = {_header_key(f["label"]): f for f in active_cf_defs}
     cf_idx: list = []
+    # iter182 — resolve per-round attendance-DATE columns ("<Round> Date") and
+    # known round SCORE columns (optionally decorated with "(max)") to their
+    # actual round names. Unknown "<X> Date" headers are NOT auto-created.
+    all_rounds_cls = await _db.ts_rounds.find({}).to_list(None)
+    round_by_key = {r["round_name"].strip().lower(): r["round_name"] for r in all_rounds_cls}
+    date_idx: list = []  # (col_index, actual_round_name)
+    unrecognized_date_headers: list = []
+
+    def _resolve_round_header(h: str):
+        k = _header_key(h)
+        base = re.sub(r"\(.*?\)\s*$", "", k).strip()  # drop a trailing "(…)"
+        if base.endswith(" date"):
+            rbase = base[:-5].strip()
+            if rbase in round_by_key:
+                return (round_by_key[rbase], "date")
+            return (None, "date_unknown")
+        if base in round_by_key:
+            return (round_by_key[base], "score")
+        return (None, None)
+
     for i, h in enumerate(headers):
         key = _header_key(h)
         if not h:
@@ -942,6 +1015,17 @@ async def import_team_scores(
         # iter181 — active custom fields resolve to their stable field_id.
         if key in cf_key_map:
             cf_idx.append((i, cf_key_map[key]))
+            continue
+        # iter182 — known round score / date columns.
+        rr, kind = _resolve_round_header(h)
+        if kind == "score" and rr:
+            round_idx.append((i, rr))
+            continue
+        if kind == "date" and rr:
+            date_idx.append((i, rr))
+            continue
+        if kind == "date_unknown":
+            unrecognized_date_headers.append(h)
             continue
         # iter135 — otherwise treat ENTIRE header as the round name. No bracket
         # parsing, no splitting, no total-score extraction.
@@ -1004,6 +1088,20 @@ async def import_team_scores(
             except (TypeError, ValueError):
                 continue
 
+        # iter182 — per-round attendance dates ("<Round> Date" columns).
+        # Blank stays absent; an invalid calendar date is a row-level error.
+        round_dates = {}
+        for i, rn in date_idx:
+            v = r[i]
+            if _is_blank(v):
+                continue
+            nd = _coerce_date(v)
+            if nd is None:
+                row_errors.append({"row": header_row_idx + 1 + row_offset,
+                                   "field": f"{rn} Date", "error": f"Invalid date: {v!r}"})
+                continue
+            round_dates[rn] = nd
+
         # iter181 — validate & collect active custom-field values (by field_id).
         custom_vals = {}
         for ci, fdef in cf_idx:
@@ -1056,6 +1154,7 @@ async def import_team_scores(
             "degree": str(_at("degree") or "").strip(),
             "passing_year": str(_at("passing_year") or "").strip(),
             "round_scores": scores,
+            "round_dates": round_dates,
             "custom_fields": custom_vals,
             "scores": {},
             "raw_columns": raw_columns,
@@ -1078,6 +1177,8 @@ async def import_team_scores(
         "column_schema": column_schema,
         "base_columns_mapped": base_idx,
         "round_columns": [h for _, h in round_idx],
+        "date_columns": [rn for _, rn in date_idx],
+        "unrecognized_date_headers": unrecognized_date_headers,
         "duplicate_base_headers": base_dupes,
         "unmapped_blank_header_columns": unmapped_blank_headers,
         "counts": {
@@ -1205,7 +1306,8 @@ async def import_team_scores(
             round_meta[r["round_name"].lower()] = {
                 "id": str(r["_id"]),
                 "version": r.get("current_version", vers[-1].get("version", 1)),
-                "max": _round_current_max(r)}
+                "max": _round_current_max(r),
+                "req_date": _round_current_req_date(r)}
         key_to_emp = {}
         async for e in _db.ts_employees.find({"import_key": {"$in": import_keys}},
                                              {"import_key": 1, "scores": 1}):
@@ -1218,6 +1320,7 @@ async def import_team_scores(
                 continue
             eid, existing_scores = tup
             new_scores = dict(existing_scores)
+            doc_dates = doc.get("round_dates") or {}
             changed = False
             for rn, sv in (doc.get("round_scores") or {}).items():
                 rm = round_meta.get(rn.lower())
@@ -1225,15 +1328,28 @@ async def import_team_scores(
                     continue
                 prev = existing_scores.get(rm["id"]) or {}
                 prev_score = prev.get("score")
+                prev_date = prev.get("attendance_date")
+                # New/changed date for this round from the sheet (if any).
+                new_date = doc_dates.get(rn)
+                # Enforce the attendance-date business rule on imported scores:
+                # a recorded score (incl. 0) under a date-required round needs a date.
+                final_date = new_date if new_date is not None else prev_date
+                if rm["req_date"] and sv is not None and not final_date:
+                    row_errors.append({
+                        "row": doc.get("name"), "field": f"{rn} Date",
+                        "error": "Attendance date required for this round's score"})
+                    continue
                 new_scores[rm["id"]] = {"score": sv, "version": rm["version"],
-                                        "max_score": rm["max"], "updated_at": _now(),
-                                        "updated_by": importer}
-                if prev_score != sv:
+                                        "max_score": rm["max"],
+                                        "attendance_date": final_date,
+                                        "updated_at": _now(), "updated_by": importer}
+                if prev_score != sv or prev_date != final_date:
                     changed = True
                     audit_events.append({
                         "employee_id": str(eid), "round_id": rm["id"], "round_name": rn,
                         "version": rm["version"], "prev_score": prev_score, "new_score": sv,
                         "prev_max": prev.get("max_score"), "new_max": rm["max"],
+                        "prev_attendance_date": prev_date, "new_attendance_date": final_date,
                         "editor": importer, "reason": f"Imported from spreadsheet ({file.filename})",
                         "kind": "initial" if prev_score is None else "correction", "at": _now()})
                     imported_scores += 1
@@ -1503,6 +1619,19 @@ def _round_current_max(r: dict) -> float:
     return float(r.get("total_score", 0) or 0)
 
 
+def _round_current_req_date(r: dict) -> bool:
+    """Current-version attendance-date requirement for a round."""
+    vers = r.get("versions")
+    if vers:
+        cv = r.get("current_version", vers[-1].get("version"))
+        for v in vers:
+            if v.get("version") == cv:
+                if "require_attendance_date" in v:
+                    return bool(v.get("require_attendance_date"))
+                break
+    return bool(r.get("require_attendance_date", False))
+
+
 def _round_public(r: dict) -> dict:
     vers = r.get("versions") or [{
         "version": 1, "max_score": float(r.get("total_score", 0) or 0),
@@ -1515,41 +1644,58 @@ def _round_public(r: dict) -> dict:
         "current_version": r.get("current_version", vers[-1].get("version")),
         "max_score": _round_current_max(r),
         "total_score": _round_current_max(r),
+        "require_attendance_date": _round_current_req_date(r),
         "versions": vers,
         "sample": bool(r.get("sample")),
         "created_at": r.get("created_at"), "updated_at": r.get("updated_at"),
     }
 
 
-async def _apply_max_score(r: dict, new_max: float, editor: str) -> dict:
-    """Change a round's maximum. If any employee already has a recorded score
-    for this round, create a NEW version (historical scores keep their own
-    version/max snapshot). Otherwise edit the current version in place."""
+async def _apply_round_config(r: dict, new_max: float, new_req_date, editor: str) -> dict:
+    """Change a round's maximum and/or attendance-date requirement. If any
+    employee already has a recorded score for this round, create ONE new
+    coherent version (historical scores keep their own version snapshot).
+    Otherwise edit the current version in place. `new_req_date=None` leaves
+    the current requirement unchanged."""
     rid = str(r["_id"])
     new_max = float(new_max)
     old_max = _round_current_max(r)
-    if new_max == old_max:
+    old_req = _round_current_req_date(r)
+    new_req = old_req if new_req_date is None else bool(new_req_date)
+    if new_max == old_max and new_req == old_req:
         return _round_public(r)
     vers = [dict(v) for v in (r.get("versions") or [
-        {"version": 1, "max_score": old_max, "created_at": r.get("created_at")}])]
+        {"version": 1, "max_score": old_max, "require_attendance_date": old_req,
+         "created_at": r.get("created_at")}])]
     has_scores = await _db.ts_employees.find_one({f"scores.{rid}.score": {"$ne": None}})
     if has_scores:
         newv = max(v.get("version", 0) for v in vers) + 1
-        vers.append({"version": newv, "max_score": new_max, "created_at": _now()})
-        upd = {"versions": vers, "current_version": newv,
-               "total_score": new_max, "updated_at": _now()}
-        await _log_config("round", rid, "max_score_versioned",
-                          {"from": old_max, "to": new_max, "version": newv}, editor)
+        vers.append({"version": newv, "max_score": new_max,
+                     "require_attendance_date": new_req, "created_at": _now()})
+        upd = {"versions": vers, "current_version": newv, "total_score": new_max,
+               "require_attendance_date": new_req, "updated_at": _now()}
+        await _log_config("round", rid, "config_versioned",
+                          {"max_from": old_max, "max_to": new_max,
+                           "req_date_from": old_req, "req_date_to": new_req,
+                           "version": newv}, editor)
     else:
         cv = r.get("current_version", vers[-1]["version"])
         for v in vers:
             if v.get("version") == cv:
                 v["max_score"] = new_max
-        upd = {"versions": vers, "total_score": new_max, "updated_at": _now()}
-        await _log_config("round", rid, "max_score_changed",
-                          {"from": old_max, "to": new_max}, editor)
+                v["require_attendance_date"] = new_req
+        upd = {"versions": vers, "total_score": new_max,
+               "require_attendance_date": new_req, "updated_at": _now()}
+        await _log_config("round", rid, "config_changed",
+                          {"max_from": old_max, "max_to": new_max,
+                           "req_date_from": old_req, "req_date_to": new_req}, editor)
     await _db.ts_rounds.update_one({"_id": r["_id"]}, {"$set": upd})
     return _round_public({**r, **upd})
+
+
+async def _apply_max_score(r: dict, new_max: float, editor: str) -> dict:
+    """Backwards-compatible wrapper — changes max only, keeps req-date."""
+    return await _apply_round_config(r, new_max, None, editor)
 
 
 async def _validate_custom_fields(incoming: dict, enforce_required: bool) -> dict:
@@ -1573,11 +1719,13 @@ async def _validate_custom_fields(incoming: dict, enforce_required: bool) -> dic
 
 
 async def _apply_score(emp: dict, round_doc: dict, new_score, editor: str,
-                       reason: str = "Set via employee form"):
+                       reason: str = "Set via employee form", attendance_date=None):
     """Write a per-round-id score with the current version/max snapshot and an
-    audit event. Validates against the round's current maximum."""
+    audit event. Validates against the round's current maximum and enforces
+    the attendance-date requirement when the round's current version needs it."""
     rid = str(round_doc["_id"])
     cur_max = _round_current_max(round_doc)
+    req_date = _round_current_req_date(round_doc)
     cv = round_doc.get("current_version",
                         (round_doc.get("versions") or [{"version": 1}])[-1]["version"])
     if new_score is not None:
@@ -1586,13 +1734,24 @@ async def _apply_score(emp: dict, round_doc: dict, new_score, editor: str,
             raise HTTPException(
                 status_code=400,
                 detail=f"Score for {round_doc.get('round_name')} must be between 0 and {cur_max}")
+    norm_date = _parse_attendance_date(attendance_date)
     prev = (emp.get("scores") or {}).get(rid)
     prev_score = prev.get("score") if prev else None
     prev_max = prev.get("max_score") if prev else None
+    prev_date = prev.get("attendance_date") if prev else None
     is_initial = prev is None or prev_score is None
-    if prev_score == new_score:
+    score_changed = prev_score != new_score
+    date_changed = norm_date is not None and norm_date != prev_date
+    if not score_changed and not date_changed:
         return
+    # Preserve an existing date when the score is unchanged and no new date given.
+    final_date = norm_date if norm_date is not None else (prev_date if not score_changed else None)
+    if req_date and new_score is not None and not final_date:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Attendance date is required to record a score for {round_doc.get('round_name')}")
     entry = {"score": new_score, "version": cv, "max_score": cur_max,
+             "attendance_date": final_date,
              "updated_at": _now(), "updated_by": editor}
     await _db.ts_employees.update_one(
         {"_id": emp["_id"]}, {"$set": {f"scores.{rid}": entry, "updated_at": _now()}})
@@ -1600,7 +1759,9 @@ async def _apply_score(emp: dict, round_doc: dict, new_score, editor: str,
         "employee_id": str(emp["_id"]), "round_id": rid,
         "round_name": round_doc.get("round_name"), "version": cv,
         "prev_score": prev_score, "new_score": new_score,
-        "prev_max": prev_max, "new_max": cur_max, "editor": editor,
+        "prev_max": prev_max, "new_max": cur_max,
+        "prev_attendance_date": prev_date, "new_attendance_date": final_date,
+        "editor": editor,
         "reason": reason, "kind": "initial" if is_initial else "correction",
         "at": _now()})
 
@@ -1643,6 +1804,7 @@ class ScoreIn(BaseModel):
     round_id: str
     score: Optional[float] = None
     reason: Optional[str] = ""
+    attendance_date: Optional[str] = None
 
 
 @ts_router.get("/fields")
@@ -1849,6 +2011,7 @@ async def set_employee_score(emp_id: str, body: ScoreIn, request: Request):
         raise HTTPException(status_code=404, detail="Round not found")
     rid = str(r["_id"])
     cur_max = _round_current_max(r)
+    req_date = _round_current_req_date(r)
     cv = r.get("current_version", (r.get("versions") or [{"version": 1}])[-1]["version"])
     new_score = body.score
     if new_score is not None:
@@ -1858,26 +2021,38 @@ async def set_employee_score(emp_id: str, body: ScoreIn, request: Request):
         if new_score > cur_max:
             raise HTTPException(status_code=400,
                                 detail=f"Score {new_score} exceeds maximum {cur_max}")
+    norm_date = _parse_attendance_date(body.attendance_date)
     scores = emp.get("scores") or {}
     prev = scores.get(rid)
     prev_score = prev.get("score") if prev else None
     prev_max = prev.get("max_score") if prev else None
+    prev_date = prev.get("attendance_date") if prev else None
     is_initial = prev is None or prev_score is None
-    if not is_initial and prev_score != new_score and not (body.reason or "").strip():
+    score_changed = prev_score != new_score
+    date_changed = norm_date is not None and norm_date != prev_date
+    if not is_initial and (score_changed or date_changed) and not (body.reason or "").strip():
         raise HTTPException(status_code=400,
-                            detail="A reason is required when changing an existing score")
+                            detail="A reason is required when changing an existing score or date")
+    final_date = norm_date if norm_date is not None else (prev_date if not score_changed else None)
+    if req_date and new_score is not None and not final_date:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Attendance date is required to record a score for {r.get('round_name')}")
     entry = {"score": new_score, "version": cv, "max_score": cur_max,
+             "attendance_date": final_date,
              "updated_at": _now(), "updated_by": editor}
     await _db.ts_employees.update_one(
         {"_id": emp["_id"]}, {"$set": {f"scores.{rid}": entry, "updated_at": _now()}})
     await _db.ts_score_audit.insert_one({
         "employee_id": emp_id, "round_id": rid, "round_name": r.get("round_name"),
         "version": cv, "prev_score": prev_score, "new_score": new_score,
-        "prev_max": prev_max, "new_max": cur_max, "editor": editor,
+        "prev_max": prev_max, "new_max": cur_max,
+        "prev_attendance_date": prev_date, "new_attendance_date": final_date,
+        "editor": editor,
         "reason": (body.reason or "").strip(),
         "kind": "initial" if is_initial else "correction", "at": _now()})
     return {"success": True, "round_id": rid, "score": new_score,
-            "max_score": cur_max, "version": cv}
+            "max_score": cur_max, "version": cv, "attendance_date": final_date}
 
 
 @ts_router.get("/employees/{emp_id}/score-history")
@@ -1911,6 +2086,8 @@ async def get_employee_detail(emp_id: str, request: Request):
             "round_id": rid, "round_name": r.get("round_name"),
             "status": r.get("status", "active"), "score": s, "max_score": mx,
             "version": sc.get("version") if sc else None,
+            "require_attendance_date": _round_current_req_date(r),
+            "attendance_date": sc.get("attendance_date") if sc else None,
             "percentage": round(s / mx * 100, 1) if (s is not None and mx) else None,
             "updated_at": sc.get("updated_at") if sc else None})
         if s is not None:
@@ -2009,12 +2186,15 @@ async def compare_employees(request: Request, employee_ids: str = Query(...)):
                 s = sc["score"]
                 mx = sc.get("max_score") or _round_current_max(r)
                 cells.append({"employee_id": str(e["_id"]), "score": s, "max_score": mx,
+                              "attendance_date": sc.get("attendance_date"),
                               "percentage": round(s / mx * 100, 1) if mx else None})
             else:
                 cells.append({"employee_id": str(e["_id"]), "score": None,
-                              "max_score": None, "percentage": None})
+                              "max_score": None, "attendance_date": None,
+                              "percentage": None})
         rounds_out.append({"round_id": rid, "round_name": r.get("round_name"),
                            "status": r.get("status", "active"),
+                           "require_attendance_date": _round_current_req_date(r),
                            "archived": r.get("status") == "archived", "cells": cells})
     recorded_sets = [frozenset(eo["recorded_round_ids"]) for eo in emp_out]
     comparable = len(set(recorded_sets)) == 1 and len(recorded_sets[0]) > 0
