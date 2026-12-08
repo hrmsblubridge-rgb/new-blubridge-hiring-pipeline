@@ -1,0 +1,46 @@
+{
+  "summary": "Ran frontend E2E tests of the Team Score Stage 2 redesign with Playwright on the public URL, logged in as Admin User. All 10 requested flows passed: page render with seed data (10 employees, 6 fields, 5 rounds); first five columns in the order Select, Status, Actions, Team, Name, then field columns, round columns and Total; the five columns stay sticky on horizontal scroll (scrollLeft 463, their positions did not move, field columns slid under them); Configure Fields create for Dropdown and required Number fields, plus toggle, archive and restore; Add Employee with required-field validation, over-max score validation and round scores, with a correct Total (8+17.5=25.5); Edit (custom field and score change kept the other data); Rounds create, edit max, deactivate, archive and restore; status modal deactivate and reactivate; delete confirm; and multi-select / Compare enablement. Found and fixed 2 bugs: a backend bug that created a phantom employee row when an employee with no email was edited, and a layout bug where the round dropdown in the employee form was squashed to almost zero width.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "PUT /api/team-score/employees/{id}", "issue": "FIXED BY TESTER: editing an employee whose email is empty created a phantom employee document {email:''}. Cause: _replace_by_email(exclude_id=...) fell into the plain-insert branch when the email was empty. Each such edit added a nameless row to the list. Fixed in team_score.py with an early return when exclude_id is set and the email is empty. Re-checked: no phantom row after the fix.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "PUT /api/team-score/employees/{id}", "issue": "Sets round_scores to {} on every edit, because the frontend never sends round_scores. Legacy name-keyed round_scores (from import or older data) are lost on any Edit. Merge or keep them instead of overwriting."},
+      {"endpoint": "PUT /api/team-score/employees/{id}", "issue": "Removing a score row (X) in Edit Employee does not clear that score on the backend. Only scores that are sent get applied, so the removed score comes back after reload."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "EmployeeModal Round Scores row", "issue": "FIXED BY TESTER: the round <select> collapsed to about 20px because the score input combined w-28 with inputCls w-full and the w-full won. Fixed with min-w-0 on the select and shrink-0 w-28 without w-full on the input. Now 576px / 112px.", "selector": "[data-testid=ts-emp-score-round-0]", "priority": "HIGH"}
+    ],
+    "integration_issues": [
+      {"flow": "Edit existing employee after a new REQUIRED field is added", "issue": "The frontend requires every active required field on Edit too. All existing employees cannot be saved until the new field is filled, even though the backend uses enforce_required=False on update. Consider enforcing required fields only on create, or only for fields that already have a value.", "affected_selectors": ["[data-testid=ts-emp-submit]"]},
+      {"flow": "Round edit max toast", "issue": "The toast always says '(new max version)' when the max changes. The backend only creates a new version when scores already exist (current_version stayed 1 for a round with no scores), so the toast can be wrong.", "affected_selectors": ["[data-testid=ts-round-submit]"]}
+    ],
+    "design_issues": [
+      {"screen": "Team Score action bar", "issues": ["The disabled 'Compare Selected' button (bg-slate-800 with disabled:opacity-40) looks like a blank grey block. The label is barely readable; use a lighter disabled style with readable text."]},
+      {"screen": "Employee modal", "issues": ["Joining Date and date-type custom fields use the browser's native date picker instead of the shadcn calendar.", "Required-field errors appear only as toasts, with no inline red error under the field.", "In Edit, score rows are listed in the order of the scores object (R2 before R1), not in round display order."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Review the tester fix in /app/backend/team_score.py (_replace_by_email: early return when exclude_id is set and email is empty).",
+    "Stop wiping legacy round_scores in update_employee (merge them or only overwrite when provided).",
+    "Support clearing a round score when its row is removed in Edit Employee (send score:null or add a delete path).",
+    "Decide on required-field enforcement in Edit for existing employees.",
+    "Make the round-edit toast reflect the actual version change (use the response current_version).",
+    "Improve the disabled Compare button contrast; consider a shadcn date picker."
+  ],
+  "critical_code_review_comments": [
+    "TeamScore.js is 714 lines; split the modals (EmployeeModal, ConfigureFieldsModal, RoundsModal) into separate files.",
+    "The unused `stick` helper (line 153) is dead code.",
+    "The onChanged() reload from modals is not awaited, and the table briefly shows 'Loading…' behind the modal after each config change. This is harmless but flickers.",
+    "Edit-form score rows for rounds that are now inactive render an empty select value (availRounds filters to active rounds only)."
+  ],
+  "updated_files": ["/app/backend/team_score.py", "/app/frontend/src/pages/TeamScore.js"],
+  "success_rate": {"backend": "N/A (frontend only; 1 backend bug found via UI flow and fixed)", "frontend": "100% of the requested flows pass (after 2 small fixes)"},
+  "seed_data_creation": "Created TEST_Source Channel (dropdown) and TEST_Experience Test (required number) fields, now ARCHIVED because there is no field delete endpoint. Created and deleted the TEST_R6 Design round. Created and deleted the TEST_Emp Alpha and TEST_NoEmail employees, plus 1 phantom doc. Seed data is untouched: 10 employees, 6 active fields, 5 active rounds.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Login is POST /api/login {username,password} (cookie). Round ids: R1 6b17ecf2536a210b4b8345b3, R2 6b17ecf2536a210b4b8345b4. Seed fields: source, experience_years (required), skills, cgpa, full_time_eligible, linkedin_verified. The archived TEST_* fields stay in the Archived tab. After modal actions, wait about 2s or close the modal before reading table headers (the reload is async)."
+}

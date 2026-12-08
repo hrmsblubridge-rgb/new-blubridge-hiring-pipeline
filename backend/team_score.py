@@ -281,6 +281,10 @@ async def _replace_by_email(new_doc: dict, exclude_id=None) -> dict:
     Returns the persisted doc with `_id` populated.
     """
     email = (new_doc.get("email") or "").strip()
+    if not email and exclude_id is not None:
+        # Manual edit path with no email → nothing to consolidate; never
+        # insert the partial {"email": ""} doc as a phantom row.
+        return new_doc
     if not email:
         # No email → behave as a plain insert (existing path used
         # `(name, email)` upsert for emptyemail rows in import; we keep
@@ -1918,7 +1922,7 @@ async def seed_sample(request: Request):
     await _clear_sample()
     now = _now()
     fields = [("Source", "dropdown", False, ["Referral", "Campus", "Job Portal", "LinkedIn"]),
-              ("Experience (Years)", "number", True, None),
+              ("Experience (Years)", "number", False, None),
               ("Skills", "multiselect", False, ["Python", "ML", "NLP", "React", "SQL"]),
               ("CGPA", "number", False, None),
               ("Full-time Eligible", "yesno", False, None),

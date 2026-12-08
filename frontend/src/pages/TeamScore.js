@@ -409,11 +409,11 @@ function EmployeeModal({ fields, rounds, editing, onClose, onChanged }) {
                         const r = rounds.find(x => x.id === p.round_id);
                         return (
                             <div key={i} className="flex gap-2 items-center" data-testid={`ts-emp-score-row-${i}`}>
-                                <select value={p.round_id} onChange={e => { const c = [...pairs]; c[i].round_id = e.target.value; setPairs(c); }} data-testid={`ts-emp-score-round-${i}`} className={`flex-1 ${inputCls}`}>
+                                <select value={p.round_id} onChange={e => { const c = [...pairs]; c[i].round_id = e.target.value; setPairs(c); }} data-testid={`ts-emp-score-round-${i}`} className={`flex-1 min-w-0 ${inputCls}`}>
                                     <option value="">— select round —</option>
                                     {availRounds(p.round_id).map(r => <option key={r.id} value={r.id}>{r.round_name} (max {r.max_score})</option>)}
                                 </select>
-                                <input value={p.score} onChange={e => { const c = [...pairs]; c[i].score = e.target.value; setPairs(c); }} type="number" step="0.01" min={0} max={r?.max_score} placeholder="Score" data-testid={`ts-emp-score-val-${i}`} className={`w-28 ${inputCls}`} />
+                                <input value={p.score} onChange={e => { const c = [...pairs]; c[i].score = e.target.value; setPairs(c); }} type="number" step="0.01" min={0} max={r?.max_score} placeholder="Score" data-testid={`ts-emp-score-val-${i}`} className={`w-28 shrink-0 ${inputCls.replace('w-full ', '')}`} />
                                 {pairs.length > 1 && <button onClick={() => setPairs(pairs.filter((_, idx) => idx !== i))} className="text-rose-500 hover:text-rose-600"><X size={16} /></button>}
                             </div>
                         );
