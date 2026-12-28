@@ -1,0 +1,27 @@
+{
+  "summary": "Frontend-only testing of 3 flows using the dev identity rishi.nayak@blubridge.com only. No forms submitted, no messages sent, no candidates created. (1) Edit Applicant Job Role: PASS. Read-only ea-job-role showed 'E2E Role B'. In edit mode, ea-input-job-role is a select with options [E2E Role B, QA Engineer]. Changed to QA Engineer, saved (toast 'Applicant information updated successfully.'), read-only view showed QA Engineer. Changed back to E2E Role B and saved; final value is E2E Role B. Name, phone, email, status and form type did not change. The only writes were 2 PUTs to /api/bb/edit-applicant/{id}. (2) Interview Schedule Reports: PASS. Today shows All (0) with both dates 2026-12-28. All Records shows All (2) = QA Engineer (1) + E2E Role B (1) = 2 rows. Each role chip filters the table to its 1 matching row, highlights that chip, and All stays (2). Choosing E2E Role B in the dropdown highlights its chip and shows the rishi row. The combinations add up: E2E + Attended + 'rishi' gives 1 row; E2E + Not Attended + 'rishi' gives 0; QA + Attended + 'rishi' gives 0 with QA chip (0). Fast typing / backspacing in the name filter always ended on results for the final text (rishi gives 1, rishiq gives 0, rishi gives 1). Reset clears the filters and sets dates back to today. (3) Candidate Journey: PASS. Reached via /candidate-journey (sidebar 'Candidate Journey'): search the email, click card journey-search-card-0, and CandidateJourneyModal opens. Section journey-reapply-blocks is titled 'RE-APPLICATION REJECTED' and shows 'QA Engineer · E2E Attend Test Form', a timestamp, the full 'You have already attended an interview with BluBridge...' message, and 'Email not sent · WhatsApp not sent'.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "InterviewReports / EditApplicantInfo", "issues": ["Date filters (Start/End Date, Scheduled Date) use the browser's native input type=date picker instead of the shadcn calendar (an existing pattern, not a regression)"]},
+      {"screen": "CandidateJourneyModal re-application block", "issues": ["The grey meta text ('Email not sent · WhatsApp not sent', role/form line) on the mauve/pink background has fairly low contrast"]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Optional: debounce the name/email/phone filters in InterviewReports. Every keystroke triggers /api/bb/interview-reports (about 2s each). reqSeq correctly ignores stale responses, but the extra requests are wasted",
+    "Optional: raise text contrast in the journey-reapply-blocks card"
+  ],
+  "critical_code_review_comments": [
+    "InterviewReports.js: fetchData depends on nameQ/emailQ/phoneQ, so the Enter/APPLY handlers are effectively redundant because each keystroke already fetches. Consider a debounce.",
+    "InterviewReports.js: the 'All' chip count comes from summary.all_total and follows the non-role filters (e.g. name 'rishi' makes it All (1)). That is consistent, but if product expects All to always show the date-only total, confirm."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (skipped per request)", "frontend": "100%"},
+  "seed_data_creation": "None. rishi's job_role was changed to QA Engineer and back to E2E Role B; final state is E2E Role B.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Login: 'Admin User'/'Admin User'. Interview reports take about 2s per fetch; wait for 'Loading...' to disappear in [data-testid=reports-section] before asserting. Role chip testids are role-chip-{RoleName} (with spaces). The journey search input is journey-search-input and the cards are journey-search-card-N. The edit-applicant search input is edit-applicant-input and the cards are edit-applicant-card-N."
+}

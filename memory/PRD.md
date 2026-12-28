@@ -745,3 +745,10 @@ Tests: seq 34/34; regressions combined 36/36, acceptance 38/38, stage234 41/41, 
 
 ## 2026-12-24 — Production data fix (no code change)
 - Created bb_registrations row for Fayaz Ahamed ps (activefaya46@gmail.com / 7904107043): Interview Scheduled, HR Executive - Talent & People Operations role, 2026-12-24 13:00. registered_at kept at original 2025-07-24 so background workers (missed/OTP) skip it. pipeline_data row mirrored; audit in bb_applicant_edits.
+
+## 2026-12-28 — Attended-once rule, schedule message, role edit, interview reports fixes
+- Attended-once rule (bb_modules._has_attended_before): any verified attendance (bb_registrations otp_verified/Attended or pipeline_data otp_verified truthy) blocks register/preview/switch-role for non-testers. Blocked attempts logged in bb_reapply_blocks, Email + WA "Reject" sent max once/24h, shown in Candidate Journey "Re-application Rejected". Existing records untouched.
+- Schedule Details: Round 1 25 min, Round 2 90 min; WA campaign "Schedule Detail New".
+- Edit Applicant: Job Role editable (validated vs bb_job_roles), mirrored to pipeline_data job_role/job_title/_normalized_job_role.
+- Interview Schedule Reports: shared _interview_reports_filters (role filter = same canonical grouping as chips), summary.all_total + selected_role, stale-response guard, export honours name/email/phone.
+- Not deployed yet; production needs a redeploy.

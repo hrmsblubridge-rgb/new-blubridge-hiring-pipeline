@@ -211,12 +211,12 @@ export default function CandidateJourneyModal({ candidate, onClose }) {
                                 <div className="border border-rose-900/50 bg-rose-950/20 divide-y divide-zinc-800">
                                     {data.reapply_blocks.map((b, i) => (
                                         <div key={i} className="px-4 py-3 space-y-1" data-testid={`journey-reapply-block-${i}`}>
-                                            <div className="flex items-center justify-between text-xs text-zinc-400">
+                                            <div className="flex items-center justify-between text-xs text-zinc-300">
                                                 <span>{b.job_role || '—'}{b.form_name ? ` · ${b.form_name}` : ''}</span>
                                                 <span>{b.attempted_at ? new Date(b.attempted_at).toLocaleString('en-IN') : ''}</span>
                                             </div>
                                             <p className="text-sm text-zinc-300 leading-snug">{b.message}</p>
-                                            <div className="text-[11px] text-zinc-500">
+                                            <div className="text-[11px] text-zinc-400">
                                                 {b.notified ? `Email ${b.email_sent ? 'sent' : 'not sent'} · WhatsApp ${b.wa_sent ? 'sent' : 'not sent'}` : 'Already notified in last 24h'}
                                             </div>
                                         </div>
