@@ -2364,6 +2364,78 @@ def _build_interview_reports_match(startDate, endDate, jobRole, attendance, coll
     return match
 
 
+# Role key used by chips, table and filter alike: _normalized_job_role →
+# job_role → job_title (skipping empty / "Unknown").
+_REPORT_ROLE_ID_EXPR = {
+    "$let": {
+        "vars": {
+            "norm": {"$ifNull": ["$_normalized_job_role", ""]},
+            "jr": {"$ifNull": ["$job_role", ""]},
+            "jt": {"$ifNull": ["$job_title", ""]},
+        },
+        "in": {
+            "$cond": [
+                {"$and": [{"$ne": ["$$norm", ""]}, {"$ne": ["$$norm", "Unknown"]}]},
+                "$$norm",
+                {"$cond": [
+                    {"$ne": ["$$jr", ""]}, "$$jr",
+                    {"$cond": [{"$ne": ["$$jt", ""]}, "$$jt", "Unknown"]},
+                ]},
+            ],
+        },
+    },
+}
+
+
+async def _interview_reports_filters(startDate, endDate, jobRole, attendance, collegeType,
+                                     name=None, email=None, phone=None) -> dict:
+    """Single filter source for list / export / export-fields. The role
+    filter selects every raw role value whose canonical title equals the
+    selected role's canonical title — the exact grouping the chips use — so
+    chip counts, "All" and table rows always agree."""
+    from server import _build_canonical_index, _canonicalize_job_role
+    kw_to_canonical, _ = await _build_canonical_index()
+    base = _build_interview_reports_match(startDate, endDate, None, attendance, collegeType)
+    npe = []
+    if name and name.strip():
+        npe.append({"name": {"$regex": re.escape(name.strip()), "$options": "i"}})
+    if email and email.strip():
+        npe.append({"email": {"$regex": re.escape(email.strip()), "$options": "i"}})
+    if phone and phone.strip():
+        npe.append({"phone": {"$regex": re.escape(phone.strip())}})
+    if npe:
+        base["$and"] = (base.get("$and") or []) + npe
+
+    groups = {}
+    for key, coll in (("pd", _db.pipeline_data), ("rc", _db.registered_candidates)):
+        groups[key] = await coll.aggregate([
+            {"$match": base},
+            {"$group": {"_id": _REPORT_ROLE_ID_EXPR, "count": {"$sum": 1}}},
+        ], allowDiskUse=True).to_list(None)
+
+    def canon(raw):
+        return _canonicalize_job_role(raw, kw_to_canonical) if raw else ""
+
+    selected = ""
+    match = dict(base)
+    if jobRole and jobRole.strip().lower() not in ("", "all"):
+        selected = canon(jobRole.strip()) or jobRole.strip()
+        sel_low = selected.strip().lower()
+        raws = sorted({g["_id"] for k in groups for g in groups[k]
+                       if g["_id"] and canon(g["_id"]).strip().lower() == sel_low})
+        role_clause = {"$expr": {"$in": [_REPORT_ROLE_ID_EXPR, raws]}}
+        match["$and"] = (base.get("$and") or []) + [role_clause]
+    return {"match": match, "base": base, "groups": groups, "selected": selected, "canon": canon}
+
+
+async def _interview_reports_src(match):
+    """pipeline_data is primary; legacy registered_candidates when empty."""
+    total = await _db.pipeline_data.count_documents(match)
+    if total:
+        return _db.pipeline_data, total
+    return _db.registered_candidates, await _db.registered_candidates.count_documents(match)
+
+
 def _format_date_ddmmyyyy(s: str) -> str:
     """Convert 'YYYY-MM-DD' → 'DD/MM/YYYY'. Returns input if not parseable."""
     if not s or not isinstance(s, str):
@@ -3179,6 +3251,8 @@ async def get_interview_reports_export_fields(
     startDate: str = Query(None), endDate: str = Query(None),
     jobRole: str = Query(None), attendance: str = Query(None),
     collegeType: str = Query(None),
+    name: Optional[str] = Query(None), email: Optional[str] = Query(None),
+    phone: Optional[str] = Query(None),
 ):
     """Return the dynamic field catalog for the Export modal.
 
@@ -3187,14 +3261,9 @@ async def get_interview_reports_export_fields(
     are silently skipped (per spec).
     """
     await _require_auth(request)
-    match = _build_interview_reports_match(startDate, endDate, jobRole, attendance, collegeType)
-
-    # Source: pipeline_data first (live), fallback to legacy join
-    src = _db.pipeline_data
-    cnt = await src.count_documents(match)
-    if cnt == 0:
-        src = _db.registered_candidates
-        cnt = await src.count_documents(match)
+    match = (await _interview_reports_filters(startDate, endDate, jobRole, attendance, collegeType,
+                                              name, email, phone))["match"]
+    src, cnt = await _interview_reports_src(match)
 
     present_keys: set = set()
     if cnt > 0:
@@ -3244,6 +3313,8 @@ async def export_interview_reports(
     startDate: str = Query(None), endDate: str = Query(None),
     jobRole: str = Query(None), attendance: str = Query(None),
     collegeType: str = Query(None),
+    name: Optional[str] = Query(None), email: Optional[str] = Query(None),
+    phone: Optional[str] = Query(None),
     format: str = Query("xlsx", regex="^(xlsx|csv)$"),
     fields: Optional[str] = Query(None, description="Comma-separated field keys; omit for all"),
 ):
@@ -3252,7 +3323,8 @@ async def export_interview_reports(
     output matches the order in the parameter. De-dupes by (email, schedule_date)."""
     await _require_auth(request)
 
-    match = _build_interview_reports_match(startDate, endDate, jobRole, attendance, collegeType)
+    match = (await _interview_reports_filters(startDate, endDate, jobRole, attendance, collegeType,
+                                              name, email, phone))["match"]
 
     # Resolve selected fields from query (preserve order). Fall back to whole catalog.
     if fields:
@@ -3288,11 +3360,7 @@ async def export_interview_reports(
     import io, csv as _csv
 
     # Pre-flight count: if zero, return 404 immediately. Use pipeline_data first; fall back.
-    src = _db.pipeline_data
-    cnt = await src.count_documents(match)
-    if cnt == 0:
-        src = _db.registered_candidates
-        cnt = await src.count_documents(match)
+    src, cnt = await _interview_reports_src(match)
     if cnt == 0:
         raise HTTPException(status_code=404, detail="No data available to export")
 
@@ -3448,33 +3516,12 @@ async def get_interview_reports(
     """
     await _require_auth(request)
 
-    # iter102 — One canonical index + raw-mappings fetch per request, reused
-    # by filter builder + row/summary canonicalization so all three layers
-    # (filter, data rows, role_counts) stay aligned with the keyword mappings.
-    from server import _build_canonical_index, _canonicalize_job_role, _get_job_keyword_mappings
+    from server import _build_canonical_index, _canonicalize_job_role
     kw_to_canonical, _ = await _build_canonical_index()
-    raw_mappings = await _get_job_keyword_mappings()
-
-    match = _build_interview_reports_match(startDate, endDate, jobRole, attendance, collegeType, _canonical_index=kw_to_canonical, _mappings=raw_mappings)
-
-    # iter111 — Per-field Name / Email / Phone filters (regex partial match).
-    _npe = []
-    if name and name.strip():
-        _npe.append({"name": {"$regex": re.escape(name.strip()), "$options": "i"}})
-    if email and email.strip():
-        _npe.append({"email": {"$regex": re.escape(email.strip()), "$options": "i"}})
-    if phone and phone.strip():
-        _npe.append({"phone": {"$regex": re.escape(phone.strip())}})
-    if _npe:
-        match["$and"] = (match.get("$and") or []) + _npe
-
-    # Source: pipeline_data is the live collection (May 2026 architecture migration);
-    # fall back to legacy registered_candidates if empty so older environments still work.
-    src = _db.pipeline_data
-    total = await src.count_documents(match)
-    if total == 0:
-        src = _db.registered_candidates
-        total = await src.count_documents(match)
+    flt = await _interview_reports_filters(startDate, endDate, jobRole, attendance, collegeType,
+                                           name, email, phone)
+    match = flt["match"]
+    src, total = await _interview_reports_src(match)
 
     skip = (page - 1) * limit
     pipeline = [
@@ -3565,119 +3612,30 @@ async def get_interview_reports(
     sres = await src.aggregate(summary_pipeline, allowDiskUse=False).to_list(None)
     base = sres[0] if sres else {"attended": 0, "not_attended": 0, "premium_colleges": 0, "non_premium_colleges": 0}
 
-    # Role counts per filter set
-    #
-    # iter125 — Chip aggregation now mirrors the data-table fallback chain
-    # `_normalized_job_role → job_role → job_title`. Before this, candidates
-    # whose `_normalized_job_role` hadn't been persisted yet (newly uploaded
-    # rows before the background reprocess fires) were bucketed as "Unknown"
-    # by `$ifNull` and then filtered out below — making chips for new roles
-    # invisible even when their candidates were already visible in the
-    # table. Falling back to the raw role inside the `$group._id` keeps the
-    # two layers consistent.
-    role_id_expr = {
-        "$let": {
-            "vars": {
-                "norm": {"$ifNull": ["$_normalized_job_role", ""]},
-                "jr": {"$ifNull": ["$job_role", ""]},
-                "jt": {"$ifNull": ["$job_title", ""]},
-            },
-            "in": {
-                "$cond": [
-                    {"$and": [
-                        {"$ne": ["$$norm", ""]},
-                        {"$ne": ["$$norm", "Unknown"]},
-                    ]},
-                    "$$norm",
-                    {"$cond": [
-                        {"$ne": ["$$jr", ""]}, "$$jr",
-                        {"$cond": [{"$ne": ["$$jt", ""]}, "$$jt", "Unknown"]},
-                    ]},
-                ],
-            },
-        },
-    }
-    role_pipeline = [
-        {"$match": match},
-        {"$group": {"_id": role_id_expr, "count": {"$sum": 1}}},
-        {"$sort": {"count": -1}},
-        {"$limit": 100},
-    ]
-    role_results = await src.aggregate(role_pipeline, allowDiskUse=False).to_list(None)
-    # iter102 — Canonical roll-up of role_counts so filter buttons show one
-    # entry per canonical job title.
-    # iter103 — Drop the null / empty / "Unknown" bucket entirely. Surfacing
-    # it as a filter button produces a chip that matches no real rows
-    # (`_normalized_job_role` is None on those records, so filtering by
-    # literal "Unknown" returns 0 hits). With iter99's canonicalization +
-    # the keyword-mapping flow, every real role resolves to a canonical
-    # title — the residual null bucket represents legacy rows without any
-    # job_role at all and should not be filterable.
-    rolled_counts: dict = {}
-    for r in role_results:
-        if not r["_id"]:
-            continue
-        canon = _canonicalize_job_role(r["_id"], kw_to_canonical)
-        if not canon or canon.strip().lower() in ("", "unknown"):
-            continue
-        rolled_counts[canon] = rolled_counts.get(canon, 0) + r["count"]
-    role_counts = dict(sorted(rolled_counts.items(), key=lambda kv: -kv[1])[:100])
-
-    # iter125e — `all_role_counts` is the JOB-ROLE-INDEPENDENT chip baseline.
-    # The legacy `role_counts` above mirrors the current filter (so when the
-    # user picks a role in the dropdown, it collapses to just that role's
-    # count). The frontend chip strip needs the FULL distribution to render
-    # every chip regardless of which role is currently filtered — otherwise
-    # newly added roles like "Social Media Marketer" never appear because
-    # the source-fallback logic locks to pipeline_data whenever it has any
-    # matching rows, leaving roles that live only in `registered_candidates`
-    # invisible.
-    #
-    # Chip count semantics MUST match what the table will show when that
-    # role is selected:
-    #   * If pipeline_data has >=1 candidate for the role → table uses
-    #     pipeline_data → chip count = pd_count
-    #   * Else → table falls back to registered_candidates → chip count
-    #     = rc_count
-    # We aggregate from BOTH collections in parallel and pick the count
-    # from whichever would be the chosen src. This makes the chip strip
-    # internally consistent with the row table for every role.
-    base_match = _build_interview_reports_match(
-        startDate, endDate, None, attendance, collegeType,
-        _canonical_index=kw_to_canonical, _mappings=raw_mappings,
-    )
-
-    async def _agg_by_role(_coll):
-        cur = await _coll.aggregate([
-            {"$match": base_match},
-            {"$group": {"_id": role_id_expr, "count": {"$sum": 1}}},
-            {"$sort": {"count": -1}},
-            {"$limit": 500},
-        ], allowDiskUse=False).to_list(None)
+    # Chip counts come from the same role groups the filter uses. Per role,
+    # pipeline_data wins when non-zero, else registered_candidates — the same
+    # fallback the table applies.
+    def _roll(group_list):
         out: dict = {}
-        for r in cur:
-            if not r["_id"]:
+        for g in group_list:
+            c = flt["canon"](g["_id"])
+            if not c or c.strip().lower() in ("", "unknown"):
                 continue
-            canon = _canonicalize_job_role(r["_id"], kw_to_canonical)
-            if not canon or canon.strip().lower() in ("", "unknown"):
-                continue
-            out[canon] = out.get(canon, 0) + r["count"]
+            out[c] = out.get(c, 0) + g["count"]
         return out
 
-    pd_counts = await _agg_by_role(_db.pipeline_data)
-    rc_counts = await _agg_by_role(_db.registered_candidates)
-    # Merge with table-consistent semantics: pd wins if non-zero, else rc.
+    pd_counts = _roll(flt["groups"]["pd"])
+    rc_counts = _roll(flt["groups"]["rc"])
     base_rolled = dict(pd_counts)
     for role, cnt in rc_counts.items():
         if base_rolled.get(role, 0) == 0:
             base_rolled[role] = cnt
     all_role_counts = dict(sorted(base_rolled.items(), key=lambda kv: -kv[1])[:200])
-    _logger.info(
-        f"[InterviewReports:Chips] all_role_counts={len(all_role_counts)} roles "
-        f"(pd_only_roles={len(pd_counts)} rc_only_roles={sum(1 for r in rc_counts if r not in pd_counts)}) "
-        f"top={list(all_role_counts.items())[:5]} "
-        f"src_primary={'pipeline_data' if src is _db.pipeline_data else 'registered_candidates'}"
-    )
+    if flt["selected"]:
+        role_counts = {flt["selected"]: total}
+    else:
+        role_counts = _roll(flt["groups"]["pd" if src is _db.pipeline_data else "rc"])
+    _, all_total = await _interview_reports_src(flt["base"])
 
     total_pages = (total + limit - 1) // limit if total else 1
     return {
@@ -3693,6 +3651,8 @@ async def get_interview_reports(
             # scheduled candidate in the current date/attendance/college slice
             # is always visible, regardless of the currently selected jobRole.
             "all_role_counts": all_role_counts,
+            "all_total": all_total,
+            "selected_role": flt["selected"],
             "attended": base.get("attended", 0),
             "not_attended": base.get("not_attended", 0),
             "premium_colleges": base.get("premium_colleges", 0),
@@ -4417,7 +4377,16 @@ async def candidate_journey(
             "history": avail_history,
         }
 
+    _rb_clauses = [c for c in ({"email": resolved_email} if resolved_email else None,
+                               {"phone": resolved_phone} if resolved_phone else None) if c]
+    reapply_blocks = await _db.bb_reapply_blocks.find(
+        {"$or": _rb_clauses},
+        {"_id": 0, "attempted_at": 1, "job_role": 1, "form_name": 1, "message": 1,
+         "notified": 1, "wa_sent": 1, "email_sent": 1},
+    ).sort("attempted_at", -1).limit(20).to_list(20) if _rb_clauses else []
+
     return {
+        "reapply_blocks": reapply_blocks,
         "basic": {
             "name": pd_doc.get("name") or "",
             "email": resolved_email,
@@ -5924,6 +5893,55 @@ async def get_public_form(form_id: str):
             }
     return result
 
+_ATTENDED_TRUTHY = [True, 1, "1"]
+
+
+async def _has_attended_before(email: str, phone: str) -> bool:
+    """Attended-once rule: True if this identity has ANY verified interview
+    attendance (any date, any role) in bb_registrations or pipeline_data."""
+    clauses = [c for c in ({"email": email} if email else None, {"phone": phone} if phone else None) if c]
+    if not clauses:
+        return False
+    if await _db.bb_registrations.find_one(
+        {"$or": clauses, "$and": [{"$or": [{"otp_verified": True}, {"status": "Attended"}]}]}, {"_id": 1}
+    ):
+        return True
+    return bool(await _db.pipeline_data.find_one(
+        {"$or": clauses, "otp_verified": {"$in": _ATTENDED_TRUTHY}}, {"_id": 1}
+    ))
+
+
+async def _record_reapply_block(email: str, phone: str, name: str, form: dict):
+    """Log the blocked attempt (shown in Candidate Journey) and notify the
+    candidate by Email + WhatsApp, at most once per 24h per identity."""
+    from messaging import ALREADY_ATTENDED_MESSAGE, notify_already_attended
+    now = datetime.now(timezone.utc)
+    clauses = [c for c in ({"email": email} if email else None, {"phone": phone} if phone else None) if c]
+    recent = await _db.bb_reapply_blocks.find_one({
+        "$or": clauses, "notified": True,
+        "attempted_at": {"$gte": (now - timedelta(hours=24)).isoformat()},
+    }, {"_id": 1})
+    doc = {
+        "email": email, "phone": phone, "name": name,
+        "job_role": form.get("job_role", ""), "form_name": form.get("name", ""),
+        "form_id": str(form.get("_id", "")), "reason": "ALREADY_ATTENDED",
+        "message": ALREADY_ATTENDED_MESSAGE, "attempted_at": now.isoformat(),
+        "notified": not recent,
+    }
+    res = await _db.bb_reapply_blocks.insert_one(doc)
+    if recent:
+        return
+
+    async def _send():
+        try:
+            wa_ok, em_ok = await notify_already_attended(name, phone, email)
+            await _db.bb_reapply_blocks.update_one(
+                {"_id": res.inserted_id}, {"$set": {"wa_sent": bool(wa_ok), "email_sent": bool(em_ok)}})
+        except Exception as e:
+            _logger.error(f"[ReapplyBlock] notify failed email={email}: {e}")
+    asyncio.create_task(_send())
+
+
 @pub_router.post("/register")
 async def register_applicant(data: RegistrationBody):
     """Public registration — no auth. Checks shortlist conditions and stores applicant.
@@ -5933,19 +5951,9 @@ async def register_applicant(data: RegistrationBody):
     if not form:
         raise HTTPException(status_code=404, detail="Form not found")
 
-    # ---- 6-MONTH RE-REGISTRATION BLOCK (iter171) ----
-    # Any applicant who has a VERIFIED interview attendance (otp_verified=True
-    # anywhere in their history, matched by email OR phone) cannot register
-    # again until six CALENDAR months have passed from their most recent
-    # verified attendance date. Previous rule was 4 months / 120 days; this
-    # change strengthens the restriction and switches to true calendar-month
-    # arithmetic (via dateutil.relativedelta) so month-end dates behave
-    # correctly regardless of month length.
-    #
-    # Pre-interview rejections (otp_verified != True) are NOT subject to this
-    # restriction — the match is strictly on verified attendance, so candidates
-    # who were form-rejected / shortlisted-but-not-scheduled / no-show / etc.
-    # are unaffected.
+    # ---- ATTENDED-ONCE RULE ----
+    # Any applicant with a verified interview attendance (any date, any role,
+    # matched by email OR phone) can never register again. Testers are exempt.
     email_norm = (data.email or "").strip().lower()
     phone_norm = re.sub(r'[^\d]', '', (data.phone or "").strip())
     if len(phone_norm) > 10:
@@ -5962,51 +5970,10 @@ async def register_applicant(data: RegistrationBody):
         _logger.info(
             f"[Cooldown] BYPASS for tester email={email_norm} phone={phone_norm}"
         )
-    else:
-        from dateutil.relativedelta import relativedelta as _relativedelta
-        now_utc = datetime.now(timezone.utc)
-        six_months_ago = (now_utc - _relativedelta(months=6)).isoformat()
-        # Pull ALL verified-attendance records for this identity so we can
-        # pick the MOST RECENT attendance date deterministically (not merely
-        # whichever one Mongo returns first). Ordering cannot be assumed
-        # without an explicit sort on the attendance-date fields.
-        attended_cursor = _db.bb_registrations.find({
-            "$and": [
-                {"$or": [{"email": email_norm}, {"phone": phone_norm}]},
-                {"otp_verified": True},
-            ]
-        }, {
-            "_id": 0,
-            "email": 1, "phone": 1,
-            "otp_verified_at": 1, "otp_sent_at": 1,
-            "last_update": 1, "schedule_date": 1,
-        })
-        most_recent_attendance = ""   # ISO string; "" sorts before any value
-        async for r in attended_cursor:
-            # Prefer `otp_verified_at` → `otp_sent_at` → `last_update` → `schedule_date`.
-            for fld in ("otp_verified_at", "otp_sent_at", "last_update", "schedule_date"):
-                v = r.get(fld)
-                if v and isinstance(v, str):
-                    if v > most_recent_attendance:
-                        most_recent_attendance = v
-                    break
-        if most_recent_attendance and most_recent_attendance >= six_months_ago:
-            # Compute eligible-again date for the candidate-facing message.
-            eligible_iso = ""
-            try:
-                parsed = datetime.fromisoformat(most_recent_attendance.replace("Z", "+00:00"))
-                eligible_dt = parsed + _relativedelta(months=6)
-                eligible_iso = eligible_dt.strftime("%d/%m/%Y")
-            except Exception:
-                pass
-            detail_msg = (
-                "You have already attended an interview with BluBridge within the last six months. "
-                "As per our recruitment policy, you will be eligible to apply again after six months "
-                "from your last interview attendance date."
-            )
-            if eligible_iso:
-                detail_msg += f" Eligible to apply again from: {eligible_iso}"
-            raise HTTPException(status_code=409, detail=detail_msg)
+    elif await _has_attended_before(email_norm, phone_norm):
+        await _record_reapply_block(email_norm, phone_norm, (data.full_name or "").strip(), form)
+        from messaging import ALREADY_ATTENDED_MESSAGE
+        raise HTTPException(status_code=409, detail=ALREADY_ATTENDED_MESSAGE)
 
     cond = form.get("conditions", {})
     job_role = form.get("job_role", "")
@@ -6615,44 +6582,10 @@ async def preview_registration(body: RegisterPreviewBody):
         )
         return {"scenario": "none"}
 
-    # 6-month attendance restriction (iter171 rule).
-    if not is_tester:
-        from dateutil.relativedelta import relativedelta as _relativedelta
-        now_utc = datetime.now(timezone.utc)
-        six_months_ago = (now_utc - _relativedelta(months=6)).isoformat()
-        attended_cursor = _db.bb_registrations.find(
-            {
-                "$and": [
-                    {"$or": [{"email": email}, {"phone": phone}]},
-                    {"otp_verified": True},
-                ]
-            },
-            {
-                "_id": 0, "otp_verified_at": 1, "otp_sent_at": 1,
-                "last_update": 1, "schedule_date": 1,
-            },
-        )
-        most_recent_attendance = ""
-        async for r in attended_cursor:
-            for fld in ("otp_verified_at", "otp_sent_at", "last_update", "schedule_date"):
-                v = r.get(fld)
-                if v and isinstance(v, str):
-                    if v > most_recent_attendance:
-                        most_recent_attendance = v
-                    break
-        if most_recent_attendance and most_recent_attendance >= six_months_ago:
-            eligible_iso = ""
-            try:
-                parsed = datetime.fromisoformat(
-                    most_recent_attendance.replace("Z", "+00:00")
-                )
-                eligible_iso = (parsed + _relativedelta(months=6)).strftime("%d/%m/%Y")
-            except Exception:
-                pass
-            return {
-                "scenario": "blocked_by_attendance",
-                "eligible_from": eligible_iso,
-            }
+    # Attended-once rule: any prior verified attendance blocks re-application.
+    if await _has_attended_before(email, phone):
+        from messaging import ALREADY_ATTENDED_MESSAGE
+        return {"scenario": "blocked_by_attendance", "message": ALREADY_ATTENDED_MESSAGE}
 
     # Active application lookup: NOT superseded, is_shortlisted=True. Most
     # recent `registered_at` wins so a historical Rejected row cannot mask a
@@ -6747,6 +6680,10 @@ async def switch_role(body: RegistrationBody):
         phone = phone[-10:]
     if not (email and phone):
         raise HTTPException(400, "Both email and phone are required for role switch.")
+    if not await _db.bb_test_credentials.find_one({"$or": [{"email": email}, {"phone": phone}]}) \
+            and await _has_attended_before(email, phone):
+        from messaging import ALREADY_ATTENDED_MESSAGE
+        raise HTTPException(409, ALREADY_ATTENDED_MESSAGE)
 
     # STRICTER identity: AND-match, not OR. Prevents hijacking a third party's
     # scheduled interview by knowing just one of (email, phone).

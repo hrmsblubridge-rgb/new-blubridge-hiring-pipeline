@@ -246,6 +246,16 @@ export default function EditApplicantInfo() {
                                     <Field label="Course" testid="ea-course" render={() => editing
                                         ? <input value={form.course || ''} onChange={e => setForm(s => ({ ...s, course: e.target.value }))} data-testid="ea-input-course" className="w-full bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm" />
                                         : (applicant.course || '—')} />
+                                    <Field label="Job Role" testid="ea-job-role" render={() => editing
+                                        ? <select value={form.job_role || ''} onChange={e => setForm(s => ({ ...s, job_role: e.target.value }))}
+                                            data-testid="ea-input-job-role"
+                                            className="w-full bg-white border border-[#e5e3d8] rounded px-2 py-1.5 text-sm">
+                                            {!applicant.job_role && <option value="">—</option>}
+                                            {(jobRoles.includes(applicant.job_role) || !applicant.job_role ? jobRoles : [applicant.job_role, ...jobRoles]).map(r => (
+                                                <option key={r} value={r}>{r}</option>
+                                            ))}
+                                          </select>
+                                        : (applicant.job_role || '—')} />
                                     <Field label="Form Type" testid="ea-form-type" render={() => editing
                                         ? <select value={form.form_type_name || ''} onChange={e => setForm(s => ({ ...s, form_type_name: e.target.value }))}
                                             data-testid="ea-input-form-type"

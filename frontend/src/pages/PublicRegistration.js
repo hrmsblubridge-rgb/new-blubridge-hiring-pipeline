@@ -82,13 +82,9 @@ export default function PublicRegistration() {
             });
             const scenario = prev.data?.scenario;
             if (scenario === 'blocked_by_attendance') {
-                setResult({
-                    status: 'BLOCKED', is_shortlisted: false,
-                    reason: 'ALREADY_ATTENDED',
-                    message: `You have already attended an interview with BluBridge within the last six months. As per our recruitment policy, you will be eligible to apply again after six months from your last interview attendance date.${prev.data.eligible_from ? ` Eligible to apply again from: ${prev.data.eligible_from}` : ''}`,
-                });
-                setStep('result');
-                setSubmitting(false);
+                // Submit so the backend logs the blocked attempt and notifies
+                // the candidate; it answers 409 with the rejection message.
+                await doRegisterSubmit();
                 return;
             }
             // iter174 — Same-role duplicate registration. Candidate is applying

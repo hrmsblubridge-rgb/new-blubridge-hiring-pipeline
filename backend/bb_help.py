@@ -242,7 +242,7 @@ GLOBAL_FAQS = [
     ("Can I bypass cooldown for testing?",
      "Yes — add the tester's email/phone via Tester Credentials. ANY match (email or phone) bypasses the 4-month restriction."),
     ("Where do the 5 manual alert templates come from?",
-     "ShortList / Schedule Detail / OTP With Job / Candidate Followups1 / Reject — all pre-approved on AiSensy."),
+     "ShortList / Schedule Detail New / OTP With Job / Candidate Followups1 / Reject — all pre-approved on AiSensy."),
     ("Why does the OTP page have a 3h window?",
      "OTP becomes valid 3h before the scheduled time and stays valid for 8h after."),
     ("How are status typos handled in Score & Round?",

@@ -96,7 +96,11 @@ export default function InterviewReports() {
         axios.get(`${API}/api/bb/job-roles?active_only=true`, { withCredentials: true }).then(r => setBbRoles(r.data.roles || [])).catch(() => {});
     }, []);
 
+    // Only the latest request may update the table (fast filter changes can
+    // otherwise let a stale response overwrite the current one).
+    const reqSeq = useRef(0);
     const fetchData = useCallback(async (pg = 1, sz = 100, sortState = null) => {
+        const seq = ++reqSeq.current;
         setLoading(true);
         try {
             const params = { page: pg, limit: sz };
@@ -110,11 +114,12 @@ export default function InterviewReports() {
             if (phoneQ) params.phone = phoneQ;
             if (sortState?.by) { params.sort_by = sortState.by; params.sort_dir = sortState.dir; }
             const res = await axios.get(`${API}/api/bb/interview-reports`, { params, withCredentials: true });
+            if (seq !== reqSeq.current) return;
             setData(res.data.data || []);
             setTotal(res.data.total || 0);
             setSummary(res.data.summary || {});
-        } catch { toast.error('Failed to load reports'); }
-        finally { setLoading(false); }
+        } catch { if (seq === reqSeq.current) toast.error('Failed to load reports'); }
+        finally { if (seq === reqSeq.current) setLoading(false); }
     }, [startDate, endDate, jobRole, attendance, collegeType, nameQ, emailQ, phoneQ]);
 
     useEffect(() => { fetchData(1, pageSize, sort); }, [fetchData, pageSize, sort]);
@@ -142,8 +147,11 @@ export default function InterviewReports() {
         if (jobRole) p.jobRole = jobRole;
         if (attendance) p.attendance = attendance;
         if (collegeType) p.collegeType = collegeType;
+        if (nameQ) p.name = nameQ;
+        if (emailQ) p.email = emailQ;
+        if (phoneQ) p.phone = phoneQ;
         return p;
-    }, [startDate, endDate, jobRole, attendance, collegeType]);
+    }, [startDate, endDate, jobRole, attendance, collegeType, nameQ, emailQ, phoneQ]);
 
     const handleDownload = async (fieldsCsv) => {
         setExporting(true);
@@ -186,25 +194,25 @@ export default function InterviewReports() {
     // page load — production-reported as "chip not generated even though
     // role + records exist".
     const allRoleCounts = summary.all_role_counts || roleCounts;
-    const baselineTotal = useRef(0);
-    if (jobRole === '' && total) {
-        baselineTotal.current = total;
-    }
+    // Backend resolves the selected role (dropdown value or chip) to its
+    // canonical chip title.
+    const selectedRole = jobRole ? (summary.selected_role || jobRole) : '';
+    const allTotal = summary.all_total ?? total;
     // Merge the selected jobRole's current count into the baseline so the
     // selected chip always shows the LIVE filtered count (matching the
     // table); other chips show the unfiltered totals so the user knows
     // what's available.
     const mergedRoleCounts = { ...allRoleCounts };
-    if (jobRole && roleCounts[jobRole] != null) {
-        mergedRoleCounts[jobRole] = roleCounts[jobRole];
+    if (selectedRole && roleCounts[selectedRole] != null) {
+        mergedRoleCounts[selectedRole] = roleCounts[selectedRole];
     }
     const baseEntries = Object.entries(mergedRoleCounts).sort((a, b) => b[1] - a[1]);
     // Move the selected role to the front (after "All") so users always
     // see what they have selected at a glance.
-    const roleEntries = jobRole
+    const roleEntries = selectedRole
         ? [
-              ...baseEntries.filter(([r]) => r === jobRole),
-              ...baseEntries.filter(([r]) => r !== jobRole),
+              ...baseEntries.filter(([r]) => r === selectedRole),
+              ...baseEntries.filter(([r]) => r !== selectedRole),
           ]
         : baseEntries;
     const visibleRoles = showAllRoles ? roleEntries : roleEntries.slice(0, 5);
@@ -289,11 +297,11 @@ export default function InterviewReports() {
                             <span className="text-xs text-zinc-500 uppercase tracking-wider mr-2">Roles:</span>
                             <button onClick={() => { setJobRole(''); setPage(1); }}
                                 data-testid="role-chip-all"
-                                className={`px-3 py-1 text-sm rounded-md transition-colors ${jobRole === '' ? 'bg-cyan-700 text-white font-medium' : 'bg-cyan-900/40 text-cyan-400 hover:bg-cyan-900/60'}`}>All ({baselineTotal.current || total})</button>
+                                className={`px-3 py-1 text-sm rounded-md transition-colors ${jobRole === '' ? 'bg-cyan-700 text-white font-medium' : 'bg-cyan-900/40 text-cyan-400 hover:bg-cyan-900/60'}`}>All ({allTotal})</button>
                             {visibleRoles.map(([r, c]) => (
                                 <button key={r} onClick={() => { setJobRole(r); setPage(1); }}
                                     data-testid={`role-chip-${r}`}
-                                    className={`px-3 py-1 text-sm rounded-md transition-colors ${jobRole === r ? 'bg-cyan-700 text-white font-medium' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700 hover:text-white'}`}>{r} ({c})</button>
+                                    className={`px-3 py-1 text-sm rounded-md transition-colors ${selectedRole === r ? 'bg-cyan-700 text-white font-medium' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700 hover:text-white'}`}>{r} ({c})</button>
                             ))}
                             {roleEntries.length > 5 && <button onClick={() => setShowAllRoles(p => !p)} className="text-xs text-cyan-500 hover:text-cyan-400 ml-1">{showAllRoles ? 'SHOW LESS' : 'SHOW ALL'}</button>}
                         </div>

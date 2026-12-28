@@ -248,7 +248,7 @@ class EditApplicantBody(BaseModel):
     year_of_graduation: Optional[int] = None
     degree: Optional[str] = None
     course: Optional[str] = None
-    job_role: Optional[str] = None       # NOT user-editable in Edit module (iter177.3)
+    job_role: Optional[str] = None
     form_type_name: Optional[str] = None # iter177.3 — editable Form Type
     status: Optional[str] = None
     schedule_date: Optional[str] = None   # YYYY-MM-DD or ""
@@ -337,6 +337,20 @@ async def edit_update(reg_id: str, body: EditApplicantBody, request: Request):
         pd_updates["form_type_name"] = new_ft
         pd_updates["hr_team"] = new_ft
         _track("form_type_name", (reg.get("form_type_name") or reg.get("hr_team") or ""), new_ft)
+
+    # Job Role edit — validated against bb_job_roles; mirrored to every role
+    # field the other modules read (job_role / job_title / _normalized_job_role).
+    if body.job_role is not None and body.job_role.strip() != (reg.get("job_role") or "").strip():
+        new_role = body.job_role.strip()
+        if not new_role:
+            raise HTTPException(400, "Job Role cannot be empty")
+        if not await _db.bb_job_roles.find_one({"name": new_role}, {"_id": 1}):
+            raise HTTPException(400, f"Job Role '{new_role}' not found")
+        updates["job_role"] = new_role
+        pd_updates["job_role"] = new_role
+        pd_updates["job_title"] = new_role
+        pd_updates["_normalized_job_role"] = new_role
+        _track("job_role", reg.get("job_role") or "", new_role)
 
     # ── Email / Phone change — duplicate-identity guard ──
     new_email = _norm_email(body.email) if body.email is not None else None

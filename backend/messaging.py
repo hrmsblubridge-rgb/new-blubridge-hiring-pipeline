@@ -773,13 +773,34 @@ async def notify_rejected_with_reason(
     return bool(wa_ok or em_ok)
 
 
+ALREADY_ATTENDED_MESSAGE = (
+    "You have already attended an interview with BluBridge. As per our recruitment policy, "
+    "candidates who have attended an interview once are not eligible to attend again, "
+    "irrespective of the job role."
+)
+
+
+async def notify_already_attended(name: str, phone: str, email: str, is_test: bool = False):
+    """Re-application blocked because the candidate attended an interview before."""
+    wa_ok = await send_whatsapp("Reject", phone, email, [], is_test=is_test)
+    html = f"""
+    <p>Dear {name or 'Candidate'},</p>
+    <p>{ALREADY_ATTENDED_MESSAGE}</p>
+    <p>Wishing you the best in your future endeavours!</p>
+    <p>Warm regards,<br>Blubridge Technologies</p>
+    """
+    em_ok = await send_email(email, phone, "Application Update - Blubridge Technologies", _email_shell(html), is_test=is_test)
+    _logger.info(f"[Reject:ALREADY_ATTENDED] email={email} wa_ok={wa_ok} em_ok={em_ok}")
+    return wa_ok, em_ok
+
+
 async def notify_schedule_confirmation(name: str, phone: str, email: str, date: str, time: str, is_test: bool = False):
     """Send schedule confirmation via WhatsApp + Email.
     iter73 — Content verbatim from BluBridge PDF reference.
     iter79 — Date/time displayed as `dd-mm-yyyy` + `hh:mm AM/PM`."""
     date = fmt_date(date)
     time = fmt_time(time)
-    wa_ok = await send_whatsapp("Schedule Detail", phone, email, [name, date, time, OFFICE_LOCATION], is_test=is_test)
+    wa_ok = await send_whatsapp("Schedule Detail New", phone, email, [name, date, time, OFFICE_LOCATION], is_test=is_test)
     body = f"""
     <p style="margin:0 0 16px 0;">Hi {name},</p>
     <p style="margin:0 0 16px 0;">Thank you for scheduling your interview with Blubridge Technologies. Your interview details are confirmed as follows:</p>
@@ -791,8 +812,8 @@ async def notify_schedule_confirmation(name: str, phone: str, email: str, date: 
       </td></tr>
     </table>
     <p style="margin:0 0 8px 0;">Your interview will consist of the following rounds:</p>
-    <p style="margin:0 0 6px 0;"><strong>Round 1:</strong> Logical Reasoning &amp; Aptitude (100 minutes)</p>
-    <p style="margin:0 0 6px 0;"><strong>Round 2:</strong> Advanced Logical Reasoning (30 minutes)</p>
+    <p style="margin:0 0 6px 0;"><strong>Round 1:</strong> Logical Reasoning &amp; Aptitude (25 minutes)</p>
+    <p style="margin:0 0 6px 0;"><strong>Round 2:</strong> Advanced Logical Reasoning (90 minutes)</p>
     <p style="margin:0 0 16px 0;font-style:italic;color:#6b7280;">If shortlisted, a further round will be conducted.</p>
     <p style="margin:0 0 16px 0;">We look forward to meeting you.</p>
     <p style="margin:24px 0 4px 0;">Best regards,</p>

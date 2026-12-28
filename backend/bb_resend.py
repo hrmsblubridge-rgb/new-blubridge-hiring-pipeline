@@ -787,7 +787,7 @@ async def template_preview(action_type: str = Query("candidate_followup")):
             ),
         },
         "schedule_details": {
-            "template": "Schedule Detail",
+            "template": "Schedule Detail New",
             "params": ["name", "schedule_date", "schedule_time", "office_location"],
             "body": (
                 "Hi {{name}},\n\n"
@@ -797,8 +797,8 @@ async def template_preview(action_type: str = Query("candidate_followup")):
                 "Time: {{schedule_time}}\n"
                 "Location: {{office_location}}\n\n"
                 "Your interview will consist of the following rounds:\n"
-                "*Round 1:* Logical Reasoning & Aptitude (100 minutes)\n"
-                "*Round 2:* Advanced Logical Reasoning (30 minutes)\n"
+                "*Round 1:* Logical Reasoning & Aptitude (25 minutes)\n"
+                "*Round 2:* Advanced Logical Reasoning (90 minutes)\n"
                 "*If shortlisted, a further round will be conducted.*\n\n"
                 "We look forward to meeting you.\n\n"
                 "Best regards,\nBlubridge Technologies"
