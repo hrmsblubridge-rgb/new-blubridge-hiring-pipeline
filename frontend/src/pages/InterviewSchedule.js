@@ -121,7 +121,8 @@ export default function InterviewSchedule() {
 
     // iter79 — Spec #6: When the selected date is today, disable all slots
     // whose 12-hour label is earlier than the current LOCAL system time.
-    const today = new Date().toISOString().split('T')[0];
+    const _d = new Date();
+    const today = `${_d.getFullYear()}-${String(_d.getMonth() + 1).padStart(2, '0')}-${String(_d.getDate()).padStart(2, '0')}`;
     const minSlotMinutes = useMemo(() => {
         if (!date || date !== today) return -1;
         const now = new Date();

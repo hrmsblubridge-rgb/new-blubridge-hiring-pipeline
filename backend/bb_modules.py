@@ -48,6 +48,7 @@ def _validate_nonempty(v, field_name="field"):
         raise ValueError(f"{field_name} is required")
     return s
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import List, Optional
 
 from bson import ObjectId
@@ -7002,7 +7003,7 @@ async def schedule_interview(token: str, data: ScheduleBody):
             f"{data.date.strip()} {time_24}",
             "%Y-%m-%d %H:%M:%S",
         )
-        if slot_dt < datetime.now():
+        if slot_dt < datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None):
             raise HTTPException(
                 status_code=400,
                 detail="Selected time slot is in the past. Please pick a future slot.",

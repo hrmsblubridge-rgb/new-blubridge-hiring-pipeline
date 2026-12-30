@@ -596,11 +596,19 @@ async def _worker_missed_interview():
                     f"now={now.strftime('%H:%M')} (>={trigger_dt.strftime('%H:%M')})"
                 )
 
-                # Mark as missed
-                await _db.bb_registrations.update_one(
-                    {"_id": doc["_id"]},
+                # Mark as missed — CAS on the scanned slot so a booking changed
+                # (reschedule / re-registration / OTP verified) after this scan
+                # is never marked Missed or sent a reschedule link.
+                _mark = await _db.bb_registrations.update_one(
+                    {"_id": doc["_id"], "status": "Interview Scheduled",
+                     "schedule_date": schedule_date, "schedule_time": doc.get("schedule_time"),
+                     "otp_verified": {"$ne": True}, "missed_marked": {"$ne": True},
+                     "superseded": {"$ne": True}, "withdrawn_by_candidate": {"$ne": True}},
                     {"$set": {"status": "Missed", "missed_marked": True, "missed_at": now.isoformat()}}
                 )
+                if _mark.modified_count != 1:
+                    _logger.info(f"[Missed:SKIP_CHANGED] email={doc.get('email')} booking changed after scan")
+                    continue
 
                 # Update registered_candidates
                 await _db.registered_candidates.update_many(

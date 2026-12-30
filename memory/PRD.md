@@ -752,3 +752,8 @@ Tests: seq 34/34; regressions combined 36/36, acceptance 38/38, stage234 41/41, 
 - Edit Applicant: Job Role editable (validated vs bb_job_roles), mirrored to pipeline_data job_role/job_title/_normalized_job_role.
 - Interview Schedule Reports: shared _interview_reports_filters (role filter = same canonical grouping as chips), summary.all_total + selected_role, stale-response guard, export honours name/email/phone.
 - Not deployed yet; production needs a redeploy.
+
+## 2026-12-30 — Reschedule-link timing investigation
+- Prod data (read-only): all 30-Dec reschedule messages fired exactly slot+1h (Raj 17:00 slot -> 18:01; 16:00 slots -> 17:00:45). No system send to Raj at ~17:02. Prod logs unavailable (deployer could not resolve deployment).
+- Fixes: missed worker now CAS-marks Missed only if status/slot/otp/superseded unchanged since scan (bg_workers._worker_missed_interview); server past-slot check uses IST (bb_modules.schedule_interview); schedule page "today" uses local date.
+- No messages sent during testing; no prod writes.
